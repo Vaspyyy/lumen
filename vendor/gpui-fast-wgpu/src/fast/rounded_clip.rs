@@ -1,4 +1,6 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for lumen: cache the last rounded-clip texture and bind group across frames
+// when clip bounds and corner radii have not changed.
 //! The private rounded-clip layer protocol is shared with the Metal renderer:
 //! reserved sprite ids identify drawable groups, each carrying padding-edge geometry.
 //! Every colour pipeline evaluates its stack of padding edges. A disabled
@@ -57,9 +59,23 @@ pub(crate) fn headless_instance() -> wgpu::Instance {
     }
 }
 
+struct CachedClips {
+    sets: Vec<Vec<Clip>>,
+    bind_group: wgpu::BindGroup,
+    alignment: u32,
+}
+
+fn sets_equal(left: &[Vec<Clip>], right: &[Vec<Clip>]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right.iter()).all(|(a, b)| {
+            bytemuck::cast_slice::<Clip, u8>(a) == bytemuck::cast_slice::<Clip, u8>(b)
+        })
+}
+
 pub(crate) struct Bindings {
     pub(crate) layout: wgpu::BindGroupLayout,
     pub(crate) unmasked: wgpu::BindGroup,
+    cached: parking_lot::Mutex<Option<CachedClips>>,
 }
 
 impl Bindings {
@@ -96,7 +112,11 @@ impl Bindings {
             &dummy.create_view(&Default::default()),
             &[0; 4],
         );
-        Self { layout, unmasked }
+        Self {
+            layout,
+            unmasked,
+            cached: parking_lot::Mutex::new(None),
+        }
     }
 
     pub(crate) fn clip_sets(
@@ -105,6 +125,11 @@ impl Bindings {
         queue: &wgpu::Queue,
         sets: &[Vec<Clip>],
     ) -> (wgpu::BindGroup, u32) {
+        if let Some(hit) = self.cached.lock().as_ref()
+            && sets_equal(&hit.sets, sets)
+        {
+            return (hit.bind_group.clone(), hit.alignment);
+        }
         let alignment = device.limits().min_uniform_buffer_offset_alignment.max(16);
         let mut all = Vec::new();
         let mut flags = vec![0u32; (alignment / 4) as usize];
@@ -137,15 +162,18 @@ impl Bindings {
             },
             data_texture.size(),
         );
-        (
-            bind(
-                device,
-                &self.layout,
-                &data_texture.create_view(&Default::default()),
-                &flags,
-            ),
+        let bind_group = bind(
+            device,
+            &self.layout,
+            &data_texture.create_view(&Default::default()),
+            &flags,
+        );
+        *self.cached.lock() = Some(CachedClips {
+            sets: sets.to_vec(),
+            bind_group: bind_group.clone(),
             alignment,
-        )
+        });
+        (bind_group, alignment)
     }
 }
 
@@ -228,6 +256,7 @@ pub(crate) fn bind_unmasked(
     );
 }
 
+#[allow(dead_code)]
 pub(crate) fn shader_source(source: &str) -> wgpu::ShaderSource<'static> {
     wgpu::ShaderSource::Wgsl(shader(source).into())
 }

@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -26,14 +27,24 @@ use crate::commands;
 use crate::config::{Clipboard, Config, CursorShape};
 use crate::graphics;
 use crate::palette;
-use crate::pty::{IoLoop, Msg, Sender};
+use crate::pty::{IoLoop, Msg, PtyReplies, Sender, SharedState};
 
 #[derive(Clone)]
-pub struct Listener(UnboundedSender<TermEvent>);
+pub struct Listener {
+    tx: UnboundedSender<TermEvent>,
+    replies: Arc<PtyReplies>,
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        let _ = self.0.unbounded_send(event);
+        match event {
+            TermEvent::PtyWrite(text) => self.replies.push_pty_write(text),
+            TermEvent::ColorRequest(index, format) => self.replies.push_color(index, format),
+            TermEvent::TextAreaSizeRequest(format) => self.replies.push_text_area(format),
+            other => {
+                let _ = self.tx.unbounded_send(other);
+            },
+        }
     }
 }
 
@@ -100,6 +111,7 @@ pub struct Terminal {
     pub images: graphics::Shared,
     /// The commands the shell has told of.
     pub commands: commands::Shared,
+    shared: Arc<SharedState>,
     /// The command that was running, and how many had ended and failed,
     /// when that was last looked at.
     commands_seen: (Option<u32>, (u64, u64)),
@@ -107,6 +119,7 @@ pub struct Terminal {
     pub size: TermSize,
     title: Option<String>,
     shell_pid: u32,
+    proc_cwd: PathBuf,
     /// The environment of the launch it was started for, if not lumen's own.
     pub env: Option<Env>,
     pub exited: bool,
@@ -202,6 +215,7 @@ pub struct Started {
     term: Arc<FairMutex<Term<Listener>>>,
     images: graphics::Shared,
     commands: commands::Shared,
+    shared: Arc<SharedState>,
     io: Sender,
     size: TermSize,
     shell_pid: u32,
@@ -230,19 +244,33 @@ impl Terminal {
         let shell_pid = pty.child().id();
 
         let (tx, rx) = unbounded();
-        let listener = Listener(tx);
-        let term = Arc::new(FairMutex::new(Term::new(term_options(config), &size, listener.clone())));
+        let replies = Arc::new(PtyReplies::default());
+        let listener = Listener { tx, replies: replies.clone() };
+        let inner_term = Term::new(term_options(config), &size, listener.clone());
+        let shared = Arc::new(SharedState::new(inner_term.mode().bits()));
+        let term = Arc::new(FairMutex::new(inner_term));
         let images = graphics::Shared::default();
         let commands = commands::Shared::new(commands::Log::new(shell_pid).into());
         let cell = (size.cell_width, size.cell_height);
-        let io_loop = IoLoop::new(term.clone(), listener, pty, images.clone(), commands.clone(), cell)?;
+        let io_loop = IoLoop::new(
+            term.clone(),
+            listener,
+            replies,
+            shared.clone(),
+            palette::snapshot(&config.colors),
+            size.into(),
+            pty,
+            images.clone(),
+            commands.clone(),
+            cell,
+        )?;
         let io = io_loop.sender();
         io_loop.spawn();
-        Ok(Started { term, images, commands, io, size, shell_pid, env: launch_env, events: rx })
+        Ok(Started { term, images, commands, shared, io, size, shell_pid, env: launch_env, events: rx })
     }
 
     pub fn new(started: Started, cx: &mut Context<Self>) -> Self {
-        let Started { term, images, commands, io, size, shell_pid, env, events: mut rx } = started;
+        let Started { term, images, commands, shared, io, size, shell_pid, env, events: mut rx } = started;
         let events = cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
                 // output arrives in bursts: take what is there, redraw once
@@ -251,8 +279,24 @@ impl Terminal {
                     batch.push(event);
                 }
                 let alive = this.update(cx, |this, cx| {
+                    let mut woke = false;
+                    let mut dirty = false;
                     for event in batch {
-                        this.handle(event, cx);
+                        match event {
+                            TermEvent::Wakeup => woke = true,
+                            TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => dirty = true,
+                            other => this.handle(other, cx),
+                        }
+                    }
+                    if woke {
+                        crate::lag::woke();
+                        if this.shared.commands_dirty.swap(false, Ordering::AcqRel) {
+                            this.notice_commands(cx);
+                        }
+                        cx.notify();
+                    } else if dirty {
+                        this.bump_generation();
+                        cx.notify();
                     }
                 });
                 if alive.is_err() {
@@ -265,11 +309,13 @@ impl Terminal {
             term,
             images,
             commands,
+            shared,
             commands_seen: (None, (0, 0)),
             io,
             size,
             title: None,
             shell_pid,
+            proc_cwd: PathBuf::from(format!("/proc/{shell_pid}/cwd")),
             env,
             exited: false,
             _events: events,
@@ -354,6 +400,43 @@ impl Terminal {
     /// Takes on what a changed config says about the terminal itself.
     pub fn configure(&self, config: &Config) {
         self.term.lock().set_options(term_options(config));
+        self.io.send(Msg::Palette(palette::snapshot(&config.colors)));
+        self.bump_generation();
+    }
+
+    /// Monotonic counter incremented whenever visible terminal state changes.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// Marks the grid as changed after a UI-side mutation (scroll, selection, resize).
+    #[inline]
+    pub fn bump_generation(&self) {
+        self.shared.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether the shell has emitted any OSC 133 command mark on this terminal.
+    #[inline]
+    pub fn has_commands(&self) -> bool {
+        self.shared.has_commands.load(Ordering::Acquire)
+    }
+
+    /// Clears any active selection and snaps back to the bottom of scrollback under one lock.
+    /// Returns `true` only when the visible grid actually changed.
+    pub fn prepare_input(&self) -> bool {
+        let mut term = self.term.lock();
+        let had_selection = term.selection.take().is_some();
+        let was_scrolled = term.grid().display_offset() > 0;
+        if was_scrolled {
+            term.scroll_display(Scroll::Bottom);
+        }
+        if had_selection || was_scrolled {
+            self.bump_generation();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn resize(&mut self, size: TermSize) {
@@ -363,14 +446,17 @@ impl Terminal {
         self.size = size;
         self.io.send(Msg::Resize(size.into(), (size.cell_width, size.cell_height)));
         commands::resize(&self.commands, &mut self.term.lock(), size);
+        self.bump_generation();
     }
 
+    #[inline]
     pub fn mode(&self) -> TermMode {
-        *self.term.lock().mode()
+        TermMode::from_bits_truncate(self.shared.mode.load(Ordering::Acquire))
     }
 
     pub fn scroll(&self, scroll: Scroll) {
         self.term.lock().scroll_display(scroll);
+        self.bump_generation();
     }
 
     /// The title the program set, or the folder the shell is in.
@@ -407,23 +493,27 @@ impl Terminal {
     /// The folder the shell is in: where a new tab or split next to this
     /// one starts.
     pub fn cwd(&self) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok()
+        std::fs::read_link(&self.proc_cwd).ok()
     }
 
     pub fn start_selection(&self, ty: SelectionType, point: GridPoint, side: Side) {
         let mut term = self.term.lock();
         term.selection = Some(Selection::new(ty, point, side));
+        self.bump_generation();
     }
 
     pub fn update_selection(&self, point: GridPoint, side: Side) {
         let mut term = self.term.lock();
         if let Some(selection) = term.selection.as_mut() {
             selection.update(point, side);
+            self.bump_generation();
         }
     }
 
     pub fn clear_selection(&self) {
-        self.term.lock().selection = None;
+        if self.term.lock().selection.take().is_some() {
+            self.bump_generation();
+        }
     }
 
     pub fn selection_text(&self) -> Option<String> {

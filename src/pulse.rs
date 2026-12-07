@@ -172,17 +172,20 @@ fn asking(pids: &[u32]) -> String {
 /// goes on and on without a line's end is not pulse, and is not kept.
 const LONGEST: u64 = 1 << 20;
 
-/// The next line of `output`, without its end. None when there is no more,
-/// and `Some(None)` for a line longer than `longest` bytes. What stands
-/// after the last line's end is no line: a pulse that ended in the middle of
-/// one has ended, and said nothing with it.
-fn next_line(output: &mut impl BufRead, longest: u64) -> Option<Option<String>> {
-    let mut line = Vec::new();
-    let read = output.by_ref().take(longest).read_until(b'\n', &mut line).ok()?;
+/// The next line of `output`, without its end, reusing `line` to avoid per-reading allocations.
+fn next_line_into(output: &mut impl BufRead, longest: u64, line: &mut Vec<u8>) -> Option<Option<String>> {
+    line.clear();
+    let read = output.by_ref().take(longest).read_until(b'\n', line).ok()?;
     if line.last() != Some(&b'\n') {
         return (read as u64 >= longest).then_some(None);
     }
-    Some(Some(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']).to_string()))
+    Some(Some(String::from_utf8_lossy(line).trim_end_matches(['\n', '\r']).to_string()))
+}
+
+#[cfg(test)]
+fn next_line(output: &mut impl BufRead, longest: u64) -> Option<Option<String>> {
+    let mut line = Vec::new();
+    next_line_into(output, longest, &mut line)
 }
 
 /// Makes writing to pulse's input fail where it would wait. A pulse that
@@ -279,6 +282,10 @@ pub struct Monitor {
     /// Whether pulse may start: once lumen has shown its first frame. Started next to
     /// it, pulse (and its first look at the GPU) made that frame late.
     ready: bool,
+    /// Per-window flag: true when the window shows the tab bar or has a running tracked command.
+    needed: HashMap<EntityId, bool>,
+    /// Delayed shutdown when every window stops needing pulse so short commands don't churn spawns.
+    idle_stop: Option<Task<()>>,
     _config: Subscription,
 }
 
@@ -302,6 +309,8 @@ pub fn init(cx: &mut App) {
             again: None,
             config: None,
             ready: false,
+            needed: HashMap::new(),
+            idle_stop: None,
             _config: cx.observe_global::<Config>(Monitor::config_changed),
         };
         monitor.config_changed(cx);
@@ -334,6 +343,7 @@ pub fn pause(cx: &mut App) {
         monitor.ready = false;
         monitor.failed = 0;
         monitor.again = None;
+        monitor.idle_stop = None;
         monitor.watch = None;
         monitor.reading = None;
         monitor.uses.clear();
@@ -351,7 +361,7 @@ fn begin(cx: &mut App) {
     monitor.clone().update(cx, |monitor, cx| {
         if !monitor.ready {
             monitor.ready = true;
-            if monitor.enabled() {
+            if monitor.enabled() && monitor.any_needed() {
                 monitor.start(cx);
             }
         }
@@ -364,9 +374,9 @@ impl Monitor {
         self.reading.as_ref()
     }
 
-    /// The pulse that is read from: the one to start for the monitor itself.
-    pub fn program(&self) -> Option<&Path> {
-        self.program.as_deref()
+    /// Resolves the `pulse` executable even before the background watcher has started.
+    pub fn resolve_program(&self) -> Option<PathBuf> {
+        self.program.clone().or_else(|| find(std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref()))
     }
 
     /// What a shell and everything it started use, as of the last reading.
@@ -374,16 +384,47 @@ impl Monitor {
         self.uses.get(&pid).filter(|found| !found.gone)
     }
 
-    /// A window says which shells it has. pulse is asked about those of all windows.
-    pub fn want(&mut self, window: EntityId, pids: Vec<u32>) {
+    /// A window says which shells it has, and whether any visible UI or running command needs pulse.
+    pub fn sync_window(&mut self, window: EntityId, pids: Vec<u32>, needed: bool, cx: &mut Context<Self>) {
         self.wanted.insert(window, pids);
+        self.needed.insert(window, needed);
         self.ask();
+        self.sync_running(cx);
     }
 
     /// A window is gone.
-    pub fn forget(&mut self, window: EntityId) {
+    pub fn forget(&mut self, window: EntityId, cx: &mut Context<Self>) {
         self.wanted.remove(&window);
+        self.needed.remove(&window);
         self.ask();
+        self.sync_running(cx);
+    }
+
+    fn any_needed(&self) -> bool {
+        self.needed.values().any(|&needed| needed)
+    }
+
+    fn sync_running(&mut self, cx: &mut Context<Self>) {
+        if self.any_needed() {
+            self.idle_stop = None;
+            if self.ready && self.enabled() && self.watch.is_none() && self.again.is_none() && self.failed < TRIES {
+                self.start(cx);
+            }
+        } else if self.watch.is_some() && self.idle_stop.is_none() {
+            self.idle_stop = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.idle_stop = None;
+                    if !this.any_needed() {
+                        this.watch = None;
+                        this.again = None;
+                        this.reading = None;
+                        this.uses.clear();
+                        cx.notify();
+                    }
+                });
+            }));
+        }
     }
 
     fn ask(&mut self) {
@@ -412,10 +453,11 @@ impl Monitor {
         self.config = Some(config);
         self.failed = 0;
         self.again = None;
+        self.idle_stop = None;
         self.watch = None;
         self.reading = None;
         self.uses.clear();
-        if self.enabled() && self.ready {
+        if self.enabled() && self.ready && self.any_needed() {
             self.start(cx);
         }
         cx.notify();
@@ -430,7 +472,7 @@ impl Monitor {
             self.again = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(LOOK_AGAIN).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.enabled() && this.watch.is_none() {
+                    if this.enabled() && this.any_needed() && this.watch.is_none() {
                         this.start(cx);
                     }
                 });
@@ -457,9 +499,11 @@ impl Monitor {
         let (tx, mut rx) = unbounded();
         std::thread::spawn(move || {
             let mut output = BufReader::new(output);
-            while let Some(line) = next_line(&mut output, LONGEST) {
+            let mut buf = Vec::new();
+            while let Some(line) = next_line_into(&mut output, LONGEST, &mut buf) {
+                let too_long = line.is_none();
                 // after a line that is too long, nothing more is read
-                if tx.unbounded_send(line.clone()).is_err() || line.is_none() {
+                if tx.unbounded_send(line).is_err() || too_long {
                     break;
                 }
             }
@@ -532,7 +576,7 @@ impl Monitor {
             self.again = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(AGAIN).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.enabled() && this.watch.is_none() {
+                    if this.enabled() && this.any_needed() && this.watch.is_none() {
                         this.start(cx);
                     }
                 });

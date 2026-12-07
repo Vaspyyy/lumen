@@ -2,7 +2,8 @@
 // Modified for gpui-fast releases: adapted to wgpu =30.0.1.
 // Modified for lumen: a window's GPU is looked for with Vulkan alone first, and only
 // then with GL too; `prewarm` starts a Vulkan device on a thread of its own before the
-// first window exists; a context remembers the display its surfaces are made on.
+// first window exists; a context remembers the display its surfaces are made on;
+// `PIPELINE_CACHE` is requested when the adapter supports it.
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
@@ -459,6 +460,10 @@ impl WgpuContext {
                 "Dual-source blending not available on this GPU. \
                 Subpixel text antialiasing will be disabled."
             );
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            required_features |= wgpu::Features::PIPELINE_CACHE;
         }
 
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;

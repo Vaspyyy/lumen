@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
@@ -30,11 +31,44 @@ const SCHEME: &str = "lumen-image:";
 /// The image part a cell shows, if its link is one of lumen's: the
 /// placement, and the cell's column and row within it.
 pub fn cell_of(uri: &str) -> Option<(u32, usize, usize)> {
-    let mut parts = uri.strip_prefix(SCHEME)?.split(':');
-    let placement = parts.next()?.parse().ok()?;
-    let col = parts.next()?.parse().ok()?;
-    let row = parts.next()?.parse().ok()?;
+    let bytes = uri.as_bytes().strip_prefix(SCHEME.as_bytes())?;
+    let (placement, rest) = parse_u32_prefix(bytes)?;
+    let rest = rest.strip_prefix(b":")?;
+    let (col, rest) = parse_usize_prefix(rest)?;
+    let rest = rest.strip_prefix(b":")?;
+    let (row, rest) = parse_usize_prefix(rest)?;
+    if !rest.is_empty() && rest[0] != b':' {
+        return None;
+    }
     Some((placement, col, row))
+}
+
+#[inline]
+fn parse_u32_prefix(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let mut value: u32 = 0;
+    let mut count = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+        count += 1;
+    }
+    (count > 0).then_some((value, &bytes[count..]))
+}
+
+#[inline]
+fn parse_usize_prefix(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let mut value: usize = 0;
+    let mut count = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value.checked_mul(10)?.checked_add(usize::from(byte - b'0'))?;
+        count += 1;
+    }
+    (count > 0).then_some((value, &bytes[count..]))
 }
 
 /// A piece of a program's output.
@@ -76,6 +110,12 @@ pub struct Filter {
 const MAX_COMMAND: usize = 4 << 20;
 
 impl Filter {
+    /// Whether the filter is outside any graphics escape sequence with no held prefix.
+    #[inline]
+    pub(crate) fn is_text(&self) -> bool {
+        self.state == State::Text && self.held == 0
+    }
+
     pub fn feed<'a>(&mut self, input: &'a [u8], mut out: impl FnMut(Piece<'a>)) {
         const START: &[u8] = b"\x1b_";
         // input[text..] is output not handed on yet
@@ -307,9 +347,31 @@ pub struct Store {
     next_id: u32,
     /// Images that are gone, whose textures the window still has to free.
     dropped: Vec<Arc<RenderImage>>,
+    /// Mirrors `!dropped.is_empty()` so callers skip locking when nothing waits to be freed.
+    has_dropped: Arc<AtomicBool>,
 }
 
-pub type Shared = Arc<Mutex<Store>>;
+#[derive(Clone, Default)]
+pub struct Shared {
+    inner: Arc<Mutex<Store>>,
+    has_dropped: Arc<AtomicBool>,
+}
+
+impl Shared {
+    pub fn lock(&self) -> Result<MutexGuard<'_, Store>, PoisonError<MutexGuard<'_, Store>>> {
+        let mut guard = self.inner.lock()?;
+        if !Arc::ptr_eq(&guard.has_dropped, &self.has_dropped) {
+            guard.has_dropped = self.has_dropped.clone();
+        }
+        Ok(guard)
+    }
+
+    /// Whether dropped images are waiting to be freed on the GPU.
+    #[inline]
+    pub fn has_dropped(&self) -> bool {
+        self.has_dropped.load(Ordering::Acquire)
+    }
+}
 
 impl Store {
     pub fn placement(&self, id: u32) -> Option<&Placement> {
@@ -327,6 +389,7 @@ impl Store {
             (self.named_bytes, self.placed_bytes) = (0, 0);
         }
         let mut dropped = std::mem::take(&mut self.dropped);
+        self.has_dropped.store(false, Ordering::Release);
         dropped.sort_by_key(|image| Arc::as_ptr(image) as usize);
         dropped.dedup_by(|a, b| Arc::ptr_eq(a, b));
         dropped
@@ -356,6 +419,7 @@ impl Store {
             return 0;
         }
         self.dropped.push(image.render.clone());
+        self.has_dropped.store(true, Ordering::Release);
         image.bytes
     }
 
@@ -534,7 +598,9 @@ impl Graphics {
         for line in term.topmost_line().0..=term.bottommost_line().0 {
             let row = &grid[Line(line)];
             for col in 0..term.columns() {
-                if let Some(link) = row[Column(col)].hyperlink()
+                let cell = &row[Column(col)];
+                if cell.extra.is_some()
+                    && let Some(link) = cell.hyperlink()
                     && let Some((placement, _, _)) = cell_of(link.uri())
                 {
                     shown.insert(placement);
@@ -681,6 +747,9 @@ fn unmark<L: EventListener>(
     for line in lines {
         for col in 0..columns {
             let cell = &mut term.grid_mut()[Line(line)][Column(col)];
+            if cell.extra.is_none() {
+                continue;
+            }
             let Some(link) = cell.hyperlink() else { continue };
             let Some((placement, _, _)) = cell_of(link.uri()) else { continue };
             if gone(placement) {
@@ -731,9 +800,16 @@ fn delete<L: EventListener>(store: &mut Store, term: &mut Term<L>, control: &Con
 
 /// Reads the image a command sends.
 fn load(control: &Control, payload: &[u8]) -> Result<Arc<Image>, String> {
-    let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(payload.iter().copied().filter(|&b| b != b'=').collect::<Vec<u8>>())
-        .map_err(|_| "EINVAL:the data is not base64")?;
+    let trimmed = payload.strip_suffix(b"==").or_else(|| payload.strip_suffix(b"=")).unwrap_or(payload);
+    let cleaned;
+    let raw = if trimmed.contains(&b'=') {
+        cleaned = trimmed.iter().copied().filter(|&b| b != b'=').collect::<Vec<u8>>();
+        cleaned.as_slice()
+    } else {
+        trimmed
+    };
+    let decoded =
+        base64::engine::general_purpose::STANDARD_NO_PAD.decode(raw).map_err(|_| "EINVAL:the data is not base64")?;
     let mut data = match control.medium {
         b'd' => decoded,
         b'f' | b't' => {

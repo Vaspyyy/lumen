@@ -1,11 +1,118 @@
 //! From the colors a program asks for to the colors of the theme.
 
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::color::Colors as Overrides;
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::term::color::{COUNT as COLOR_COUNT, Colors as Overrides};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb as VteRgb};
 use gpui::Hsla;
 
 use crate::config::{Colors, Rgb};
+
+/// Snapshot of the theme's indexed and named palette for direct OSC color query replies on the PTY thread.
+pub fn snapshot(colors: &Colors) -> Box<[VteRgb; COLOR_COUNT]> {
+    let mut table = Box::new([VteRgb { r: 0, g: 0, b: 0 }; COLOR_COUNT]);
+    for (index, slot) in table.iter_mut().enumerate() {
+        let rgb = indexed(index, colors);
+        *slot = VteRgb { r: rgb.0, g: rgb.1, b: rgb.2 };
+    }
+    table
+}
+
+/// Precomputed palette lookup table covering all 256 indexed colors and named slots,
+/// plus a single-entry cache for adjacent truecolor cells.
+pub struct PaletteLut {
+    rgb: [Rgb; COLOR_COUNT],
+    hsla: [Hsla; COLOR_COUNT],
+    last_spec_rgb: Rgb,
+    last_spec_hsla: Hsla,
+    has_last_spec: bool,
+}
+
+impl Default for PaletteLut {
+    fn default() -> Self {
+        Self {
+            rgb: [Rgb(0, 0, 0); COLOR_COUNT],
+            hsla: [Hsla::default(); COLOR_COUNT],
+            last_spec_rgb: Rgb(0, 0, 0),
+            last_spec_hsla: Hsla::default(),
+            has_last_spec: false,
+        }
+    }
+}
+
+impl PaletteLut {
+    /// Fills all `COLOR_COUNT` entries from the active theme `colors` and dynamic OSC `overrides`.
+    pub fn rebuild(&mut self, overrides: &Overrides, colors: &Colors) {
+        let normal = colors.normal.list();
+        let bright = colors.bright.list();
+        let dim = |c: Rgb| Rgb((c.0 as f32 * 0.66) as u8, (c.1 as f32 * 0.66) as u8, (c.2 as f32 * 0.66) as u8);
+        self.rgb[..8].copy_from_slice(&normal);
+        self.rgb[8..16].copy_from_slice(&bright);
+        for i in 0..216 {
+            let level = |n: usize| if n == 0 { 0 } else { (55 + 40 * n) as u8 };
+            self.rgb[16 + i] = Rgb(level(i / 36), level(i / 6 % 6), level(i % 6));
+        }
+        for i in 0..24 {
+            let v = (8 + 10 * i) as u8;
+            self.rgb[232 + i] = Rgb(v, v, v);
+        }
+        for own in &colors.indexed_colors {
+            let index = usize::from(own.index);
+            if (16..=255).contains(&index) {
+                self.rgb[index] = own.color;
+            }
+        }
+        for (offset, slot) in self.rgb[256..COLOR_COUNT].iter_mut().enumerate() {
+            let index = 256 + offset;
+            *slot = match index {
+                i if i == NamedColor::Foreground as usize || i == NamedColor::BrightForeground as usize => {
+                    colors.primary.foreground
+                },
+                i if i == NamedColor::Background as usize => colors.primary.background,
+                i if i == NamedColor::Cursor as usize => colors.cursor.cursor.unwrap_or(colors.primary.foreground),
+                i if i >= NamedColor::DimBlack as usize && i <= NamedColor::DimWhite as usize => {
+                    dim(normal[i - NamedColor::DimBlack as usize])
+                },
+                i if i == NamedColor::DimForeground as usize => dim(colors.primary.foreground),
+                _ => colors.primary.foreground,
+            };
+        }
+        for index in 0..COLOR_COUNT {
+            if let Some(set) = overrides[index] {
+                self.rgb[index] = Rgb(set.r, set.g, set.b);
+            }
+            self.hsla[index] = self.rgb[index].hsla();
+        }
+        self.has_last_spec = false;
+    }
+
+    #[inline]
+    pub fn resolve(&mut self, color: Color) -> Hsla {
+        match color {
+            Color::Spec(rgb) => {
+                let rgb = Rgb(rgb.r, rgb.g, rgb.b);
+                if self.has_last_spec && self.last_spec_rgb == rgb {
+                    return self.last_spec_hsla;
+                }
+                let hsla = rgb.hsla();
+                self.last_spec_rgb = rgb;
+                self.last_spec_hsla = hsla;
+                self.has_last_spec = true;
+                hsla
+            },
+            Color::Named(name) => self.hsla[name as usize],
+            Color::Indexed(index) => self.hsla[usize::from(index)],
+        }
+    }
+
+    #[inline]
+    pub fn rgb(&self, color: Color) -> Rgb {
+        match color {
+            Color::Spec(rgb) => Rgb(rgb.r, rgb.g, rgb.b),
+            Color::Named(name) => self.rgb[name as usize],
+            Color::Indexed(index) => self.rgb[usize::from(index)],
+        }
+    }
+}
 
 /// Color `index` of the 256-color palette: the theme's 16, the 6×6×6 cube,
 /// the gray ramp. Above that are the named colors (foreground, background,
@@ -54,6 +161,7 @@ fn named(index: usize, colors: &Colors) -> Rgb {
 
 /// A cell's color: what the program changed at run time (OSC 4, 10, 11)
 /// wins over the theme.
+#[allow(dead_code)]
 pub fn resolve(color: Color, overrides: &Overrides, colors: &Colors) -> Hsla {
     rgb(color, overrides, colors).hsla()
 }

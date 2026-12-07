@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{Global, Hsla, Rgba, WindowBackgroundAppearance, WindowDecorations};
 use serde::Deserialize;
@@ -814,7 +815,18 @@ pub struct Config {
     /// running: the settings from before stay, and the window says why.
     #[serde(skip)]
     pub problem: Option<String>,
+    /// Monotonic counter bumped each time a config is checked/loaded, used to key render caches.
+    #[serde(skip)]
+    generation: u64,
+    #[serde(skip)]
+    cached_accent: Option<Hsla>,
+    #[serde(skip)]
+    cached_ui: Option<Ui>,
+    #[serde(skip)]
+    cached_background_image: Option<Option<PathBuf>>,
 }
+
+static NEXT_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl Default for Config {
     fn default() -> Self {
@@ -840,6 +852,10 @@ impl Default for Config {
             launch: Launch::default(),
             new_tab_folder: TabFolder::default(),
             problem: None,
+            generation: 0,
+            cached_accent: None,
+            cached_ui: None,
+            cached_background_image: None,
         }
     }
 }
@@ -904,7 +920,22 @@ impl Config {
         self.cursor.thickness = self.cursor.thickness.filter(|t| !t.is_nan()).map(|t| t.clamp(1., 20.));
         self.mouse.scroll_multiplier = within(self.mouse.scroll_multiplier, 0.1, 20., mouse.scroll_multiplier);
         self.pulse.every = self.pulse.every.clamp(1, 60);
+        self.generation = NEXT_CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.cached_accent = Some(self.colors.accent.hsla());
+        self.cached_ui = Some(self.compute_ui());
+        self.cached_background_image = Some(self.window.background_image().filter(|path| path.is_file()));
         self
+    }
+
+    /// Monotonic identifier assigned when this config was loaded and validated.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Validated path to the background image if configured and present when loaded.
+    pub fn existing_background_image(&self) -> Option<&PathBuf> {
+        self.cached_background_image.as_ref().and_then(|cached| cached.as_ref())
     }
 
     /// Whether a window with this many tabs shows the tab bar.
@@ -932,21 +963,30 @@ impl Config {
 
     /// What the window lets through of what is behind it.
     pub fn appearance(&self) -> WindowBackgroundAppearance {
-        if self.window.opacity < 1. && self.window.blur {
-            WindowBackgroundAppearance::Blurred
-        } else {
+        if self.window.opacity < 1. {
+            if self.window.blur { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent }
+        } else if self.window.decorations == Decorations::Lumen {
+            // Lumen-drawn client decorations need transparent borders for rounded corners and shadow.
             WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
         }
     }
 
+    #[inline]
     pub fn accent(&self) -> Hsla {
-        self.colors.accent.hsla()
+        self.cached_accent.unwrap_or_else(|| self.colors.accent.hsla())
     }
 
     /// The colors of lumen's own parts: what `[colors.ui]` sets, and for the
     /// rest, shades of its text color, which is white or black, whichever
     /// stands out more on the theme's background (and a black shadow).
+    #[inline]
     pub fn ui(&self) -> Ui {
+        self.cached_ui.unwrap_or_else(|| self.compute_ui())
+    }
+
+    fn compute_ui(&self) -> Ui {
         let set = &self.colors.ui;
         let background = self.colors.primary.background;
         let white = Rgb(0xff, 0xff, 0xff);
@@ -978,6 +1018,115 @@ impl Config {
     }
 }
 
+/// Dynamically loaded subset of `libfontconfig.so.1` so startup resolves fonts
+/// in-process instead of spawning an `fc-match` subprocess.
+struct Fontconfig {
+    name_parse: unsafe extern "C" fn(*const u8) -> *mut libc::c_void,
+    config_substitute: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::c_int) -> libc::c_int,
+    default_substitute: unsafe extern "C" fn(*mut libc::c_void),
+    font_match: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, *mut libc::c_int) -> *mut libc::c_void,
+    pattern_get_string:
+        unsafe extern "C" fn(*const libc::c_void, *const libc::c_char, libc::c_int, *mut *const u8) -> libc::c_int,
+    pattern_destroy: unsafe extern "C" fn(*mut libc::c_void),
+}
+
+// SAFETY: Fontconfig functions called after `FcInit()` operate on thread-safe shared config and local patterns.
+unsafe impl Send for Fontconfig {}
+unsafe impl Sync for Fontconfig {}
+
+impl Fontconfig {
+    fn get() -> Option<&'static Self> {
+        static FC: std::sync::OnceLock<Option<Fontconfig>> = std::sync::OnceLock::new();
+        FC.get_or_init(|| {
+            // SAFETY: Loading the standard system fontconfig library and resolving its public C ABI symbols.
+            // The handle stays loaded for process lifetime because fontconfig holds global cached state.
+            unsafe {
+                let handle = libc::dlopen(c"libfontconfig.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if handle.is_null() {
+                    return None;
+                }
+                macro_rules! sym {
+                    ($name:literal, $ty:ty) => {{
+                        let ptr = libc::dlsym(handle, $name.as_ptr());
+                        if ptr.is_null() {
+                            return None;
+                        }
+                        std::mem::transmute::<*mut libc::c_void, $ty>(ptr)
+                    }};
+                }
+                let fc_init = sym!(c"FcInit", unsafe extern "C" fn() -> libc::c_int);
+                if fc_init() == 0 {
+                    return None;
+                }
+                Some(Fontconfig {
+                    name_parse: sym!(c"FcNameParse", unsafe extern "C" fn(*const u8) -> *mut libc::c_void),
+                    config_substitute: sym!(
+                        c"FcConfigSubstitute",
+                        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::c_int) -> libc::c_int
+                    ),
+                    default_substitute: sym!(c"FcDefaultSubstitute", unsafe extern "C" fn(*mut libc::c_void)),
+                    font_match: sym!(
+                        c"FcFontMatch",
+                        unsafe extern "C" fn(
+                            *mut libc::c_void,
+                            *mut libc::c_void,
+                            *mut libc::c_int,
+                        ) -> *mut libc::c_void
+                    ),
+                    pattern_get_string: sym!(
+                        c"FcPatternGetString",
+                        unsafe extern "C" fn(
+                            *const libc::c_void,
+                            *const libc::c_char,
+                            libc::c_int,
+                            *mut *const u8,
+                        ) -> libc::c_int
+                    ),
+                    pattern_destroy: sym!(c"FcPatternDestroy", unsafe extern "C" fn(*mut libc::c_void)),
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    fn match_family(&self, pattern: &str) -> Option<String> {
+        let c_pattern = std::ffi::CString::new(pattern).ok()?;
+        // SAFETY: All pointers are validated non-null and destroyed before returning; the borrowed
+        // family string lives until `pattern_destroy(matched)`.
+        unsafe {
+            let pat = (self.name_parse)(c_pattern.as_ptr().cast());
+            if pat.is_null() {
+                return None;
+            }
+            const FC_MATCH_PATTERN: libc::c_int = 0;
+            const FC_RESULT_MATCH: libc::c_int = 0;
+            (self.config_substitute)(std::ptr::null_mut(), pat, FC_MATCH_PATTERN);
+            (self.default_substitute)(pat);
+            let mut result: libc::c_int = 0;
+            let matched = (self.font_match)(std::ptr::null_mut(), pat, &mut result);
+            (self.pattern_destroy)(pat);
+            if matched.is_null() {
+                return None;
+            }
+            let mut raw: *const u8 = std::ptr::null();
+            let found = if (self.pattern_get_string)(matched, c"family".as_ptr(), 0, &mut raw) == FC_RESULT_MATCH
+                && !raw.is_null()
+            {
+                std::ffi::CStr::from_ptr(raw.cast())
+                    .to_str()
+                    .ok()
+                    .map(|text| text.split(',').next().unwrap_or(text).trim())
+                    .filter(|first| !first.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            (self.pattern_destroy)(matched);
+            found
+        }
+    }
+}
+
 /// The name the system knows a font family by. "monospace" is whatever the
 /// desktop's fixed-width font is, and a name that is close to an installed
 /// one (MapleMono for Maple Mono) is taken to mean it. A family that isn't
@@ -985,6 +1134,9 @@ impl Config {
 /// survives, so that falls back to the desktop's fixed-width font too.
 fn installed_family(wanted: &str) -> String {
     let ask = |pattern: &str| -> Option<String> {
+        if let Some(fc) = Fontconfig::get() {
+            return fc.match_family(pattern);
+        }
         let out = std::process::Command::new("fc-match").args(["-f", "%{family}", pattern]).output().ok()?;
         let text = String::from_utf8(out.stdout).ok()?;
         // a font can have several names, the first is the one to ask for

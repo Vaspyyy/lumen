@@ -45,10 +45,17 @@ const LONGEST: usize = 8;
 pub struct Scanner {
     state: State,
     /// The parameters and intermediates of the sequence so far.
-    sequence: Vec<u8>,
+    sequence: [u8; LONGEST],
+    len: usize,
 }
 
 impl Scanner {
+    /// Whether the scanner is outside any escape sequence.
+    #[inline]
+    pub(crate) fn is_text(&self) -> bool {
+        self.state == State::Text
+    }
+
     /// Calls `found` for each question that ends in `input`, with how many
     /// bytes of `input` come before and with it.
     pub fn feed(&mut self, input: &[u8], mut found: impl FnMut(usize, Query)) {
@@ -65,7 +72,7 @@ impl Scanner {
                 State::Esc => {
                     if input[i] == b'[' {
                         i += 1;
-                        self.sequence.clear();
+                        self.len = 0;
                         self.state = State::Csi;
                     } else {
                         // some other escape sequence; this byte is looked at again, it may be the next ESC
@@ -77,17 +84,25 @@ impl Scanner {
                     match byte {
                         // parameters and intermediates
                         0x20..=0x3f => {
-                            self.sequence.push(byte);
                             i += 1;
-                            if self.sequence.len() > LONGEST {
+                            // Every query starts with '>' (`>q`, `>0q`) or '1' (`16t`): drop all
+                            // other CSI sequences (like SGR colors) on the very first byte.
+                            if (self.len == 0 && byte != b'>' && byte != b'1')
+                                || (self.len == 1 && self.sequence[0] == b'1' && byte != b'6')
+                                || (self.len == 1 && self.sequence[0] == b'>' && byte != b'0')
+                                || self.len >= 2
+                            {
                                 self.state = State::Text;
+                            } else {
+                                self.sequence[self.len] = byte;
+                                self.len += 1;
                             }
                         },
                         // the final byte
                         0x40..=0x7e => {
                             i += 1;
                             self.state = State::Text;
-                            match (self.sequence.as_slice(), byte) {
+                            match (&self.sequence[..self.len], byte) {
                                 (b">" | b">0", b'q') => found(i, Query::Version),
                                 (b"16", b't') => found(i, Query::CellSize),
                                 _ => {},

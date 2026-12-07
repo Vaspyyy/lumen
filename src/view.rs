@@ -28,7 +28,7 @@ use crate::actions::{
 };
 use crate::commands;
 use crate::config::Config;
-use crate::element::{Geometry, MarkSpot, Motion, TerminalElement};
+use crate::element::{Geometry, GridCache, GridView, MarkSpot, Motion, TerminalElement};
 use crate::keys::Press;
 use crate::links::{self, Target};
 use crate::palette;
@@ -170,6 +170,8 @@ pub struct TerminalView {
     pub terminal: Entity<Terminal>,
     pub focus: FocusHandle,
     geometry: Rc<Cell<Option<Geometry>>>,
+    grid_cache: Rc<RefCell<GridCache>>,
+    grid: Entity<GridView>,
     zoom: f32,
     /// A selection is being dragged out.
     selecting: bool,
@@ -190,6 +192,7 @@ pub struct TerminalView {
     slash_at: Option<Instant>,
     /// Where the mouse is, while it is over this pane.
     mouse: Option<Point<Pixels>>,
+    hover_checked: Instant,
     modifiers: Modifiers,
     hover: Option<Hover>,
     /// When the pane last got the keyboard, or its window came to the front.
@@ -207,7 +210,7 @@ pub struct TerminalView {
     search: Option<Search>,
     /// The wait before the matches are looked for again after new output.
     search_refresh: Option<Task<()>>,
-    _blink: Task<()>,
+    _blink: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -223,11 +226,25 @@ impl TerminalView {
     pub fn new(started: Started, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminal = cx.new(|cx| Terminal::new(started, cx));
         let focus = cx.focus_handle();
+        let geometry = Rc::new(Cell::new(None));
+        let marks = Rc::new(RefCell::new(Vec::new()));
+        let grid_cache = Rc::new(RefCell::new(GridCache::default()));
+        let grid = {
+            let terminal = terminal.clone();
+            let geometry = geometry.clone();
+            let marks = marks.clone();
+            let grid_cache = grid_cache.clone();
+            cx.new(move |_| GridView::new(terminal, geometry, marks, grid_cache))
+        };
         let subscriptions = vec![
             cx.observe(&terminal, |this, _, cx| {
                 // what is under the mouse, and what the search finds, may have changed
-                this.update_hover(cx);
+                if this.mouse.is_some() && this.hover_checked.elapsed() >= Duration::from_millis(50) {
+                    this.hover_checked = Instant::now();
+                    this.update_hover(cx);
+                }
                 this.refresh_search_soon(cx);
+                this.grid.update(cx, |_, cx| cx.notify());
                 cx.emit(ViewEvent::Output);
                 cx.notify();
             }),
@@ -238,9 +255,10 @@ impl TerminalView {
                 TerminalEvent::Command(event) => cx.emit(ViewEvent::Command(*event)),
                 TerminalEvent::Notify(note) => cx.emit(ViewEvent::Notify(note.clone())),
             }),
-            cx.on_focus(&focus, window, |this, _, cx| {
-                this.touch();
+            cx.on_focus(&focus, window, |this, window, cx| {
+                let _ = this.touch();
                 this.awake = Instant::now();
+                this.sync_blink(window, cx);
                 this.report_focus(true, cx);
                 cx.emit(ViewEvent::Focused);
                 cx.notify();
@@ -249,48 +267,27 @@ impl TerminalView {
                 if window.is_window_active() {
                     this.awake = Instant::now();
                 }
+                this.sync_blink(window, cx);
                 // a command for the prompt is a link only in the window that is worked in
                 cx.notify();
             }),
-            cx.on_blur(&focus, window, |this, _, cx| {
+            cx.on_blur(&focus, window, |this, window, cx| {
+                this.sync_blink(window, cx);
                 this.report_focus(false, cx);
                 cx.notify();
             }),
             cx.observe_global::<Config>(|this, cx| {
                 this.terminal.read(cx).configure(cx.global::<Config>());
+                this.dirty_grid(cx);
                 cx.notify();
             }),
         ];
-        let first = Duration::from_millis(cx.global::<Config>().cursor.blink_interval);
-        let blink = cx.spawn(async move |this, cx| {
-            let mut interval = first;
-            loop {
-                cx.background_executor().timer(interval).await;
-                let next = this.update(cx, |this, cx| {
-                    let cursor = &cx.global::<Config>().cursor;
-                    let next = Duration::from_millis(cursor.blink_interval);
-                    if !cursor.blink {
-                        return next;
-                    }
-                    // typing holds the cursor lit
-                    let on = !this.blink_on || this.last_input.elapsed() < Duration::from_millis(500);
-                    if on != this.blink_on {
-                        this.blink_on = on;
-                        this.blink_at = Instant::now();
-                        cx.notify();
-                    }
-                    next
-                });
-                match next {
-                    Ok(next) => interval = next,
-                    Err(_) => break,
-                }
-            }
-        });
-        TerminalView {
+        let mut view = TerminalView {
             terminal,
             focus,
-            geometry: Rc::new(Cell::new(None)),
+            geometry,
+            grid_cache,
+            grid,
             zoom: 1.,
             selecting: false,
             reported_cell: None,
@@ -303,26 +300,89 @@ impl TerminalView {
             composing: std::env::var("LUMEN_COMPOSING").ok().filter(|_| crate::preview()),
             slash_at: None,
             mouse: None,
+            hover_checked: Instant::now() - Duration::from_secs(1),
             modifiers: Modifiers::default(),
             hover: None,
             awake: Instant::now(),
             armed: false,
             found: RefCell::new(None),
-            marks: Rc::default(),
+            marks,
             hovered_mark: None,
             keys_down: Vec::new(),
             search: None,
             search_refresh: None,
-            _blink: blink,
+            _blink: None,
             _subscriptions: subscriptions,
-        }
+        };
+        view.sync_blink(window, cx);
+        view
     }
 
-    fn touch(&mut self) {
-        self.last_input = Instant::now();
+    fn dirty_grid(&self, cx: &mut Context<Self>) {
+        let zoom = self.zoom;
+        let hovered_mark = self.hovered_mark;
+        let search = self.search.as_ref().map(|search| (search.matches.clone(), search.current));
+        self.grid.update(cx, |grid, cx| {
+            grid.zoom = zoom;
+            grid.hovered_mark = hovered_mark;
+            grid.search = search;
+            cx.notify();
+        });
+    }
+
+    /// Runs the cursor blink timer only while blink is enabled and this pane owns active focus.
+    fn sync_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = cx.global::<Config>().cursor.blink && self.focus.is_focused(window) && window.is_window_active();
+        if !active {
+            self._blink = None;
+            if !self.blink_on {
+                self.blink_on = true;
+                self.blink_at = Instant::now() - Duration::from_secs(1);
+            }
+            return;
+        }
+        if self._blink.is_some() {
+            return;
+        }
+        let first = Duration::from_millis(cx.global::<Config>().cursor.blink_interval);
+        self._blink = Some(cx.spawn(async move |this, cx| {
+            let mut interval = first;
+            loop {
+                cx.background_executor().timer(interval).await;
+                let next = this.update(cx, |this, cx| {
+                    let cursor = &cx.global::<Config>().cursor;
+                    if !cursor.blink {
+                        this._blink = None;
+                        return None;
+                    }
+                    let next = Duration::from_millis(cursor.blink_interval);
+                    // typing holds the cursor lit
+                    let on = !this.blink_on || this.last_input.elapsed() < Duration::from_millis(500);
+                    if on != this.blink_on {
+                        this.blink_on = on;
+                        this.blink_at = Instant::now();
+                        cx.notify();
+                    }
+                    Some(next)
+                });
+                match next {
+                    Ok(Some(next)) => interval = next,
+                    _ => break,
+                }
+            }
+        }));
+    }
+
+    /// Holds the cursor lit while typing; returns true only when waking from a dimmed half.
+    fn touch(&mut self) -> bool {
+        let now = Instant::now();
+        self.last_input = now;
         if !self.blink_on {
             self.blink_on = true;
-            self.blink_at = Instant::now();
+            self.blink_at = now;
+            true
+        } else {
+            false
         }
     }
 
@@ -337,14 +397,19 @@ impl TerminalView {
     }
 
     /// Sends what was typed, and shows the prompt it went to.
+    /// Avoids scheduling a redundant pre-echo frame when nothing changed visually yet.
     pub fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         crate::lag::sent(bytes.len());
         let terminal = self.terminal.read(cx);
-        terminal.clear_selection();
-        terminal.scroll(Scroll::Bottom);
+        let changed = terminal.prepare_input();
         terminal.write(bytes);
-        self.touch();
-        cx.notify();
+        let woke_cursor = self.touch();
+        if changed {
+            self.dirty_grid(cx);
+        }
+        if changed || woke_cursor {
+            cx.notify();
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -448,6 +513,7 @@ impl TerminalView {
 
     fn scroll_by(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
         self.terminal.read(cx).scroll(scroll);
+        self.dirty_grid(cx);
         self.update_hover(cx);
         cx.notify();
     }
@@ -457,6 +523,7 @@ impl TerminalView {
             Some(f) => (self.zoom * f).clamp(0.4, 4.),
             None => 1.,
         };
+        self.dirty_grid(cx);
         cx.notify();
     }
 
@@ -719,6 +786,8 @@ impl TerminalView {
             };
             term.scroll_display(Scroll::Delta(wanted - offset));
         }
+        terminal.bump_generation();
+        self.dirty_grid(cx);
         self.update_hover(cx);
         cx.notify();
     }
@@ -919,6 +988,7 @@ impl TerminalView {
             Some(_) => None,
             None => Some(Search { query: String::new(), matches: Rc::new([]), current: None, history: 0 }),
         };
+        self.dirty_grid(cx);
         cx.notify();
     }
 
@@ -931,6 +1001,7 @@ impl TerminalView {
         match key.key.as_str() {
             "escape" => {
                 self.search = None;
+                self.dirty_grid(cx);
                 cx.notify();
             },
             // Enter goes back in time, as the newest match is where a search starts
@@ -1001,6 +1072,7 @@ impl TerminalView {
                     .filter(|_| !matches.is_empty());
                 search.history = history;
                 search.matches = matches.into();
+                this.dirty_grid(cx);
                 cx.notify();
             });
         }));
@@ -1024,8 +1096,11 @@ impl TerminalView {
         if let Some(search) = &self.search
             && let Some(found) = search.current.and_then(|i| search.matches.get(i))
         {
-            self.terminal.read(cx).term.lock().scroll_to_point(*found.start());
+            let terminal = self.terminal.read(cx);
+            terminal.term.lock().scroll_to_point(*found.start());
+            terminal.bump_generation();
         }
+        self.dirty_grid(cx);
         cx.notify();
     }
 
@@ -1068,6 +1143,7 @@ impl TerminalView {
                 let terminal = self.terminal.read(cx);
                 terminal.start_selection(ty, terminal.grid_point(col, row), side);
                 self.selecting = true;
+                self.dirty_grid(cx);
                 cx.notify();
             },
             MouseButton::Middle => {
@@ -1090,6 +1166,7 @@ impl TerminalView {
         let mark = if hovered && !self.selecting { self.mark_at(event.position).map(|spot| spot.id) } else { None };
         if mark != self.hovered_mark {
             self.hovered_mark = mark;
+            self.dirty_grid(cx);
             cx.notify();
         }
         let Some(geometry) = self.geometry.get() else {
@@ -1100,6 +1177,7 @@ impl TerminalView {
             let side = if right_half { Side::Right } else { Side::Left };
             let terminal = self.terminal.read(cx);
             terminal.update_selection(terminal.grid_point(col, row), side);
+            self.dirty_grid(cx);
             cx.notify();
             return;
         }
@@ -1126,6 +1204,7 @@ impl TerminalView {
                     // a click that selected nothing takes the old selection away
                     self.terminal.read(cx).clear_selection();
                 }
+                self.dirty_grid(cx);
                 cx.notify();
             }
             return;
@@ -1179,6 +1258,7 @@ impl TerminalView {
             terminal.write(key.repeat(steps.unsigned_abs() as usize));
         } else {
             terminal.scroll(Scroll::Delta(steps));
+            self.dirty_grid(cx);
         }
         self.update_hover(cx);
         cx.notify();
@@ -1345,6 +1425,11 @@ fn find<T>(term: &Term<T>, query: &str) -> Vec<Match> {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let should_blink =
+            cx.global::<Config>().cursor.blink && self.focus.is_focused(window) && window.is_window_active();
+        if should_blink != self._blink.is_some() {
+            self.sync_blink(window, cx);
+        }
         let focused = self.focus.is_focused(window) && (window.is_window_active() || crate::preview());
         let mut link = self.live_link(focused, cx).cloned();
         let hint = match (&link, self.geometry.get()) {
@@ -1369,7 +1454,7 @@ impl Render for TerminalView {
         let mut context = KeyContext::default();
         context.add("Terminal");
         // the keys for commands are lumen's only where the shell marks its commands
-        if !self.terminal.read(cx).commands.lock().unwrap().is_empty() {
+        if self.terminal.read(cx).has_commands() {
             context.add("marks");
         }
         if self.mode(cx).contains(TermMode::ALT_SCREEN) {
@@ -1416,21 +1501,19 @@ impl Render for TerminalView {
                     this.drop_paths(std::slice::from_ref(&file.path), window, cx);
                 }
             }))
+            .child(self.grid.clone())
             .child(TerminalElement {
                 terminal: self.terminal.clone(),
                 view: cx.entity(),
                 focus: self.focus.clone(),
                 geometry: self.geometry.clone(),
+                cache: self.grid_cache.clone(),
                 focused,
                 cursor_on: self.blink_on,
                 blink_at: self.blink_at,
                 motion: self.motion.clone(),
-                zoom: self.zoom,
                 link: link.map(|hover| hover.segments).unwrap_or_default(),
-                search: self.search.as_ref().map(|search| (search.matches.clone(), search.current)),
                 composing: self.composing.clone(),
-                marks: self.marks.clone(),
-                hovered_mark: self.hovered_mark,
             })
             .children(spots)
             .children(about)
@@ -1510,14 +1593,19 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
-        self.composing = None;
+        let had_composing = self.composing.take().is_some();
         if text.is_empty() {
-            cx.notify();
+            if had_composing {
+                cx.notify();
+            }
         } else if let Some(search) = &mut self.search {
             search.query.push_str(text);
             self.search_changed(cx);
         } else {
             self.send(text.as_bytes().to_vec(), cx);
+            if had_composing {
+                cx.notify();
+            }
         }
     }
 
@@ -1530,7 +1618,7 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.composing = (!new_text.is_empty()).then(|| new_text.to_string());
-        self.touch();
+        let _ = self.touch();
         cx.notify();
     }
 

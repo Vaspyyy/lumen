@@ -1,8 +1,9 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for gpui-fast releases: adapted to wgpu =30.0.1.
 // Modified for lumen: the first window's context comes from `WgpuContext::new_for_window`
-// (Vulkan first, a prewarmed device if there is one), and surfaces are made with the
-// display the context remembers.
+// (Vulkan first, a prewarmed device if there is one), surfaces are made with the
+// display the context remembers, and render pipelines persist a `wgpu::PipelineCache`
+// under the user's cache directory.
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -687,6 +688,7 @@ impl WgpuRendererCore {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn create_pipelines(
         device: &wgpu::Device,
         layouts: &WgpuBindGroupLayouts,
@@ -695,6 +697,29 @@ impl WgpuRendererCore {
         path_sample_count: u32,
         dual_source_blending: bool,
         uses_webgl_instance_data: bool,
+    ) -> WgpuPipelines {
+        Self::create_pipelines_cached(
+            device,
+            layouts,
+            surface_format,
+            alpha_mode,
+            path_sample_count,
+            dual_source_blending,
+            uses_webgl_instance_data,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_pipelines_cached(
+        device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
+        surface_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        path_sample_count: u32,
+        dual_source_blending: bool,
+        uses_webgl_instance_data: bool,
+        adapter_info: Option<&wgpu::AdapterInfo>,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -724,19 +749,38 @@ impl WgpuRendererCore {
         } else {
             STORAGE_BUFFER_SHADERS
         };
-        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpui_shaders"),
-            source: crate::fast::rounded_clip::shader_source(shader_source),
-        });
+        let wgsl = crate::fast::rounded_clip::shader(shader_source);
+        let subpixel_wgsl =
+            dual_source_blending.then(|| crate::fast::rounded_clip::shader(SUBPIXEL_SHADERS));
 
-        let subpixel_shader_module = if dual_source_blending {
-            Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gpui_subpixel_shaders"),
-                source: crate::fast::rounded_clip::shader_source(SUBPIXEL_SHADERS),
-            }))
-        } else {
+        #[cfg(not(target_family = "wasm"))]
+        let (pipeline_cache, pipeline_cache_path, pipeline_cache_initial) = load_pipeline_cache(
+            device,
+            adapter_info,
+            surface_format,
+            alpha_mode,
+            path_sample_count,
+            dual_source_blending,
+            &wgsl,
+            subpixel_wgsl.as_deref(),
+        );
+        #[cfg(target_family = "wasm")]
+        let pipeline_cache: Option<wgpu::PipelineCache> = {
+            let _ = adapter_info;
             None
         };
+
+        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpui_shaders"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+
+        let subpixel_shader_module = subpixel_wgsl.map(|source| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_subpixel_shaders"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        });
 
         let blend_mode = match alpha_mode {
             wgpu::CompositeAlphaMode::PreMultiplied => {
@@ -801,7 +845,7 @@ impl WgpuRendererCore {
                     alpha_to_coverage_enabled: false,
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             })
         };
 
@@ -951,6 +995,11 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        #[cfg(not(target_family = "wasm"))]
+        if let (Some(cache), Some(path)) = (pipeline_cache, pipeline_cache_path) {
+            save_pipeline_cache(cache, path, pipeline_cache_initial);
+        }
+
         WgpuPipelines {
             quads,
             shadows,
@@ -1095,8 +1144,9 @@ impl WgpuRenderer {
             return;
         };
         crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
+        let adapter_info = &core.adapter_info;
         let resources = &mut core.resources;
-        resources.pipelines = WgpuRendererCore::create_pipelines(
+        resources.pipelines = WgpuRendererCore::create_pipelines_cached(
             &resources.device,
             &resources.bind_group_layouts,
             format,
@@ -1104,6 +1154,7 @@ impl WgpuRenderer {
             core.rendering_params.path_sample_count,
             core.dual_source_blending,
             core.uses_webgl_instance_data,
+            Some(adapter_info),
         );
 
         if let RendererState::Ready { surface, core } = &self.state {
@@ -1250,7 +1301,8 @@ impl WgpuRendererCore {
         let dual_source_blending =
             context.supports_dual_source_blending() && !uses_webgl_instance_data;
         let bind_group_layouts = Self::create_bind_group_layouts(&device, uses_webgl_instance_data);
-        let pipelines = Self::create_pipelines(
+        let adapter_info_for_cache = context.adapter.get_info();
+        let pipelines = Self::create_pipelines_cached(
             &device,
             &bind_group_layouts,
             target_format,
@@ -1258,6 +1310,7 @@ impl WgpuRendererCore {
             rendering_params.path_sample_count,
             dual_source_blending,
             uses_webgl_instance_data,
+            Some(&adapter_info_for_cache),
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
@@ -2637,6 +2690,128 @@ impl RenderingParameters {
             subpixel_enhanced_contrast,
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(not(target_family = "wasm"))]
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn pipeline_cache_path(
+    info: &wgpu::AdapterInfo,
+    surface_format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    path_sample_count: u32,
+    dual_source_blending: bool,
+    wgsl: &str,
+    subpixel_wgsl: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash = fnv1a_update(hash, &info.vendor.to_le_bytes());
+    hash = fnv1a_update(hash, &info.device.to_le_bytes());
+    hash = fnv1a_update(hash, format!("{:?}", info.backend).as_bytes());
+    hash = fnv1a_update(hash, info.driver.as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(hash, info.driver_info.as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(hash, format!("{surface_format:?}:{alpha_mode:?}:{path_sample_count}:{dual_source_blending}").as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(hash, wgsl.as_bytes());
+    if let Some(sub) = subpixel_wgsl {
+        hash = fnv1a_update(hash, &[0]);
+        hash = fnv1a_update(hash, sub.as_bytes());
+    }
+    Some(
+        base.join("lumen")
+            .join(format!("wgpu-pipeline-{:04x}-{:04x}-{hash:016x}.bin", info.vendor, info.device)),
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+fn load_pipeline_cache(
+    device: &wgpu::Device,
+    adapter_info: Option<&wgpu::AdapterInfo>,
+    surface_format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    path_sample_count: u32,
+    dual_source_blending: bool,
+    wgsl: &str,
+    subpixel_wgsl: Option<&str>,
+) -> (Option<wgpu::PipelineCache>, Option<std::path::PathBuf>, Option<Vec<u8>>) {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return (None, None, None);
+    }
+    let Some(info) = adapter_info else {
+        return (None, None, None);
+    };
+    let Some(path) = pipeline_cache_path(
+        info,
+        surface_format,
+        alpha_mode,
+        path_sample_count,
+        dual_source_blending,
+        wgsl,
+        subpixel_wgsl,
+    ) else {
+        return (None, None, None);
+    };
+    let initial = std::fs::metadata(&path)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_PIPELINE_CACHE_BYTES)
+        .and_then(|_| std::fs::read(&path).ok());
+    // SAFETY: Cache bytes were produced by an earlier `PipelineCache::get_data()` for this
+    // adapter/driver/shader key, and `fallback: true` discards corrupt or stale blobs safely.
+    let cache = unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("gpui_pipeline_cache"),
+            data: initial.as_deref(),
+            fallback: true,
+        })
+    };
+    (Some(cache), Some(path), initial)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn save_pipeline_cache(
+    cache: wgpu::PipelineCache,
+    path: std::path::PathBuf,
+    initial: Option<Vec<u8>>,
+) {
+    let Some(updated) = cache.get_data() else {
+        return;
+    };
+    if updated.is_empty() || initial.as_deref() == Some(updated.as_slice()) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("wgpu-pipeline-save".into())
+        .spawn(move || {
+            let Some(parent) = path.parent() else {
+                return;
+            };
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
+            let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, &updated).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        });
 }
 
 #[cfg(test)]

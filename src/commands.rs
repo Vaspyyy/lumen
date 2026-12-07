@@ -44,17 +44,59 @@ pub enum Part {
     Left,
 }
 
-/// The command a cell belongs to and the part of it, if its link is one of
-/// lumen's marks.
-pub fn cell_of(uri: &str) -> Option<(u32, Part)> {
-    let (id, part) = uri.strip_prefix(SCHEME)?.split_once(':')?;
-    let part = match part {
-        "p" => Part::Prompt,
-        "i" => Part::Input,
-        "x" => Part::Left,
+/// Internal mark part distinguishing full prompt clears (`:x`) from input-only clears (`:y`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawPart {
+    Prompt,
+    Input,
+    /// Cleared by `forget_above(..., None, ...)`: no active prompt or input of this command stands above.
+    FullLeft,
+    /// Cleared by `forget_above(..., Some(Part::Input), ...)`: prompt cells of this command may still stand above.
+    InputLeft,
+}
+
+impl RawPart {
+    #[inline]
+    fn as_part(self) -> Part {
+        match self {
+            RawPart::Prompt => Part::Prompt,
+            RawPart::Input => Part::Input,
+            RawPart::FullLeft | RawPart::InputLeft => Part::Left,
+        }
+    }
+}
+
+#[inline]
+fn cell_of_raw(uri: &str) -> Option<(u32, RawPart)> {
+    let bytes = uri.as_bytes().strip_prefix(SCHEME.as_bytes())?;
+    let mut id: u32 = 0;
+    let mut count = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        id = id.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let part = match bytes.get(count..)? {
+        b":p" => RawPart::Prompt,
+        b":i" => RawPart::Input,
+        b":x" => RawPart::FullLeft,
+        b":y" => RawPart::InputLeft,
         _ => return None,
     };
-    Some((id.parse().ok()?, part))
+    Some((id, part))
+}
+
+/// The command a cell belongs to and the part of it, if its link is one of
+/// lumen's marks.
+#[inline]
+pub fn cell_of(uri: &str) -> Option<(u32, Part)> {
+    let (id, part) = cell_of_raw(uri)?;
+    Some((id, part.as_part()))
 }
 
 /// What a shell said.
@@ -180,9 +222,34 @@ pub struct Scanner {
     other: bool,
     /// How many bytes went to the terminal that the log has not been told of.
     fed: usize,
+    /// Whether any mark has been seen on this stream.
+    active: bool,
+    /// Whether bytes passed to the parser since the last mark could have moved the cursor upward.
+    saw_move_up: bool,
 }
 
 impl Scanner {
+    /// Whether the scanner is outside any OSC escape sequence.
+    #[inline]
+    pub(crate) fn is_text(&self) -> bool {
+        self.state == State::Text
+    }
+
+    /// Whether any mark has been seen yet.
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Records plain bytes forwarded straight to the terminal parser.
+    #[inline]
+    pub(crate) fn record_fed(&mut self, bytes: usize, may_move_up: bool) {
+        self.fed = self.fed.saturating_add(bytes);
+        if may_move_up {
+            self.saw_move_up = true;
+        }
+    }
+
     /// Calls `found` for each mark that ends in `input`, with how many bytes
     /// of `input` come before and with it.
     pub fn feed(&mut self, input: &[u8], mut found: impl FnMut(usize, Mark)) {
@@ -211,14 +278,28 @@ impl Scanner {
                     let end = input[i..].iter().position(|&b| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a));
                     let upto = end.map_or(input.len(), |at| i + at);
                     if !self.other {
-                        self.payload.extend_from_slice(&input[i..upto]);
-                        let could_be = KINDS.iter().any(|kind| {
-                            let known = self.payload.len().min(kind.len());
-                            self.payload[..known] == kind[..known]
-                        });
-                        self.other = !could_be || self.payload.len() > MAX_MARK;
-                        if self.other {
+                        let chunk = &input[i..upto];
+                        let existing = self.payload.len();
+                        if existing + chunk.len() > MAX_MARK {
+                            self.other = true;
                             self.payload.clear();
+                        } else {
+                            // Check prefix before copying so large OSC 8/52 payloads are never copied.
+                            let could_be = KINDS.iter().any(|kind| {
+                                let known_existing = existing.min(kind.len());
+                                if self.payload[..known_existing] != kind[..known_existing] {
+                                    return false;
+                                }
+                                let rem_kind = &kind[known_existing..];
+                                let known_chunk = chunk.len().min(rem_kind.len());
+                                chunk[..known_chunk] == rem_kind[..known_chunk]
+                            });
+                            if could_be {
+                                self.payload.extend_from_slice(chunk);
+                            } else {
+                                self.other = true;
+                                self.payload.clear();
+                            }
                         }
                     }
                     i = upto;
@@ -401,8 +482,14 @@ pub struct Log {
     tallest: usize,
     /// The command that ran when it did. How it ended may still be said.
     over: Option<u32>,
-    /// The shell's process, whose folder a command starts in.
-    shell: Option<u32>,
+    /// Prebuilt `/proc/<pid>/cwd` path so `Mark::Output` does not format it on every command.
+    proc_cwd: Option<PathBuf>,
+    /// Whether the current open prompt has ever had `Part::Input` cells tagged.
+    has_input: bool,
+    /// Whether `forget_above` has stamped any `Left` cells for the current command.
+    has_left: bool,
+    /// Whether cursor-up sequences may have written active cells above an earlier `Left` line.
+    may_have_moved_up: bool,
     /// What programs wanted the user to know, until someone takes it.
     notes: Vec<Note>,
 }
@@ -414,7 +501,7 @@ pub type Shared = Arc<Mutex<Log>>;
 
 impl Log {
     pub fn new(shell: u32) -> Log {
-        Log { shell: Some(shell), ..Log::default() }
+        Log { proc_cwd: Some(PathBuf::from(format!("/proc/{shell}/cwd"))), ..Log::default() }
     }
 
     pub fn get(&self, id: u32) -> Option<&Command> {
@@ -487,6 +574,9 @@ impl Log {
             self.commands.pop_first();
         }
         self.current = Some(id);
+        self.has_input = false;
+        self.has_left = false;
+        self.may_have_moved_up = false;
         id
     }
 
@@ -564,8 +654,14 @@ impl Log {
                 // being typed, was marked as typed: readline's mode, which stands before
                 // all of a prompt. It is this prompt's, and says nothing of whose line it is.
                 let typing = matches!(self.phase, Phase::Prompt | Phase::Input);
-                let before = self.current.filter(|_| typing).map(|id| typed_before(term, id)).unwrap_or_default();
-                remark(term, &before, None);
+                let before = self
+                    .current
+                    .filter(|_| typing && self.has_input)
+                    .map(|id| typed_before(term, id))
+                    .unwrap_or_default();
+                if !before.is_empty() {
+                    remark(term, &before, None);
+                }
                 // No command was sent off since the prompt that is open: this is that
                 // prompt, written again. After a resize, under a list of completions, on
                 // a cleared screen, below an empty line that was sent off, below a shell
@@ -581,7 +677,11 @@ impl Log {
                     Some(id) if again => {
                         // what is left of it further up is an earlier copy, and no command
                         let reach = self.reach(term, self.written);
-                        forget_above(term, line, id, None, reach);
+                        let stop_at_left = self.has_left && !self.may_have_moved_up;
+                        if forget_above(term, line, id, None, reach, stop_at_left) {
+                            self.has_left = true;
+                        }
+                        self.may_have_moved_up = false;
                         id
                     },
                     _ => self.open(),
@@ -589,7 +689,9 @@ impl Log {
                 (self.written, self.typed) = (0, 0);
                 (self.widest, self.tallest) = (0, 0);
                 self.phase = Phase::Prompt;
-                remark(term, &before, Some(id));
+                if !before.is_empty() {
+                    remark(term, &before, Some(id));
+                }
                 tag(term, Some((id, Part::Prompt)));
             },
             Mark::Aside { right } => {
@@ -597,9 +699,11 @@ impl Log {
                     // What a further line begins with before its prompt (readline's
                     // mode) was marked as typed. Before a prompt at the right of the
                     // line stands the command.
-                    if !right {
+                    if !right && self.has_input {
                         let before = typed_before(term, id);
-                        remark(term, &before, Some(id));
+                        if !before.is_empty() {
+                            remark(term, &before, Some(id));
+                        }
                     }
                     self.aside = true;
                     tag(term, Some((id, Part::Prompt)));
@@ -610,19 +714,27 @@ impl Log {
                     self.phase = Phase::Input;
                     // the end of a prompt beside what is typed: typing goes on
                     if !std::mem::take(&mut self.aside) {
-                        // What stands before this mark on its line is the prompt. Written
-                        // again while a command is being typed (the last line of a prompt
-                        // of several), it was marked as typed.
-                        let before = typed_before(term, id);
-                        remark(term, &before, Some(id));
-                        // Nothing is typed above the line a prompt ends on: what is marked
-                        // so there is left of an earlier copy, on lines the terminal has
-                        // wrapped anew.
-                        let line = term.grid().cursor.point.line;
                         let typed = std::mem::take(&mut self.typed);
-                        let reach = self.reach(term, typed);
-                        forget_above(term, line, id, Some(Part::Input), reach);
+                        if self.has_input {
+                            // What stands before this mark on its line is the prompt. Written
+                            // again while a command is being typed (the last line of a prompt
+                            // of several), it was marked as typed.
+                            let before = typed_before(term, id);
+                            if !before.is_empty() {
+                                remark(term, &before, Some(id));
+                            }
+                            // Nothing is typed above the line a prompt ends on: what is marked
+                            // so there is left of an earlier copy, on lines the terminal has
+                            // wrapped anew.
+                            let line = term.grid().cursor.point.line;
+                            let reach = self.reach(term, typed);
+                            let stop_at_left = self.has_left && !self.may_have_moved_up;
+                            if forget_above(term, line, id, Some(Part::Input), reach, stop_at_left) {
+                                self.has_left = true;
+                            }
+                        }
                     }
+                    self.has_input = true;
                     tag(term, Some((id, Part::Input)));
                 }
             },
@@ -640,7 +752,7 @@ impl Log {
                     _ => self.open(),
                 };
                 let text = command.or_else(|| typed(term, id)).map(|text| text.trim().to_string());
-                let cwd = self.shell.and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok());
+                let cwd = self.proc_cwd.as_deref().and_then(|path| std::fs::read_link(path).ok());
                 if let Some(entry) = self.commands.get_mut(&id) {
                     entry.text = text.filter(|text| !text.is_empty());
                     entry.cwd = cwd;
@@ -679,6 +791,7 @@ pub fn resize<L: EventListener, S: Dimensions>(log: &Shared, term: &mut Term<L>,
 
 /// Parses `bytes` into the grid, and takes on the marks among them where
 /// they stand.
+#[cfg(test)]
 pub fn advance<L: EventListener>(
     scanner: &mut Scanner,
     log: &Shared,
@@ -687,12 +800,33 @@ pub fn advance<L: EventListener>(
     bytes: &[u8],
 ) {
     let mut marks = Vec::new();
+    advance_with(scanner, log, parser, term, bytes, &mut marks);
+}
+
+/// Same as [`advance`], reusing `marks` across calls and returning `(applied_any, has_commands)`.
+pub(crate) fn advance_with<L: EventListener>(
+    scanner: &mut Scanner,
+    log: &Shared,
+    parser: &mut ansi::Processor,
+    term: &mut Term<L>,
+    bytes: &[u8],
+    marks: &mut Vec<(usize, Mark)>,
+) -> (bool, bool) {
+    marks.clear();
     scanner.feed(bytes, |end, mark| marks.push((end, mark)));
     let mut done = 0;
-    for (end, mark) in marks {
-        parser.advance(term, &bytes[done..end]);
+    let mut applied = false;
+    let mut has_commands = false;
+    for (end, mark) in marks.drain(..) {
+        let slice = &bytes[done..end];
+        if scanner.active && !scanner.saw_move_up && bytes_may_move_up(slice) {
+            scanner.saw_move_up = true;
+        }
+        parser.advance(term, slice);
         scanner.fed = scanner.fed.saturating_add(end - done);
         done = end;
+        scanner.active = true;
+        applied = true;
         // Inside a synchronized update the parser holds the text back until the
         // update ends. The mark belongs between that text, so the update is ended
         // here: in order matters more than all at once. A note has no place in the text.
@@ -701,20 +835,119 @@ pub fn advance<L: EventListener>(
         }
         let mut log = log.lock().unwrap();
         log.wrote(std::mem::take(&mut scanner.fed));
+        if std::mem::take(&mut scanner.saw_move_up) {
+            log.may_have_moved_up = true;
+        }
         log.apply(mark, term);
+        has_commands = !log.is_empty();
     }
-    parser.advance(term, &bytes[done..]);
-    scanner.fed = scanner.fed.saturating_add(bytes.len() - done);
+    let tail = &bytes[done..];
+    if scanner.active && !scanner.saw_move_up && bytes_may_move_up(tail) {
+        scanner.saw_move_up = true;
+    }
+    parser.advance(term, tail);
+    scanner.fed = scanner.fed.saturating_add(tail.len());
+    (applied, has_commands)
+}
+
+/// Conservative check for whether `bytes` contains any escape sequence that can
+/// move the cursor upward on the screen. SGR, horizontal cursor motion, erase
+/// line, and complete OSC sequences cannot.
+pub(crate) fn bytes_may_move_up(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(offset) = bytes[i..].iter().position(|&b| b == 0x1b) {
+        let esc = i + offset;
+        let Some(&next) = bytes.get(esc + 1) else {
+            return true;
+        };
+        match next {
+            b'[' => {
+                let mut j = esc + 2;
+                loop {
+                    let Some(&byte) = bytes.get(j) else {
+                        return true;
+                    };
+                    j += 1;
+                    match byte {
+                        0x40..=0x7e => {
+                            if !matches!(
+                                byte,
+                                b'm' | b'K'
+                                    | b'G'
+                                    | b'C'
+                                    | b'D'
+                                    | b'B'
+                                    | b'E'
+                                    | b'X'
+                                    | b'P'
+                                    | b'@'
+                                    | b'S'
+                                    | b'h'
+                                    | b'l'
+                                    | b'n'
+                                    | b'c'
+                                    | b'q'
+                                    | b't'
+                            ) {
+                                return true;
+                            }
+                            i = j;
+                            break;
+                        },
+                        0x1b => {
+                            i = j - 1;
+                            break;
+                        },
+                        0x18 | 0x1a => {
+                            i = j;
+                            break;
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            b']' => {
+                let j = esc + 2;
+                let Some(end) = bytes[j..].iter().position(|&b| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a)) else {
+                    return true;
+                };
+                let at = j + end;
+                match bytes[at] {
+                    0x07 | 0x18 | 0x1a => i = at + 1,
+                    0x1b => {
+                        let Some(&after) = bytes.get(at + 1) else {
+                            return true;
+                        };
+                        i = if after == b'\\' { at + 2 } else { at };
+                    },
+                    _ => unreachable!(),
+                }
+            },
+            b'\\' => i = esc + 2,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// The link that marks a cell as this part of command `id`.
-fn link_of(id: u32, part: Part) -> String {
+fn link_of_raw(id: u32, part: RawPart) -> String {
     let part = match part {
-        Part::Prompt => 'p',
-        Part::Input => 'i',
-        Part::Left => 'x',
+        RawPart::Prompt => 'p',
+        RawPart::Input => 'i',
+        RawPart::FullLeft => 'x',
+        RawPart::InputLeft => 'y',
     };
     format!("{SCHEME}{id}:{part}")
+}
+
+fn link_of(id: u32, part: Part) -> String {
+    let raw = match part {
+        Part::Prompt => RawPart::Prompt,
+        Part::Input => RawPart::Input,
+        Part::Left => RawPart::FullLeft,
+    };
+    link_of_raw(id, raw)
 }
 
 /// Makes what is written from here on cells of this command's own lines, or
@@ -741,9 +974,15 @@ fn tag<L: EventListener>(term: &mut Term<L>, cells: Option<(u32, Part)>) {
 fn typed_before<L>(term: &Term<L>, id: u32) -> Vec<Column> {
     let cursor = &term.grid().cursor;
     let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
-    let typed = link_of(id, Part::Input);
     let row = &term.grid()[cursor.point.line];
-    (0..end).map(Column).filter(|&column| row[column].hyperlink().is_some_and(|link| link.uri() == typed)).collect()
+    (0..end)
+        .map(Column)
+        .filter(|&column| {
+            let cell = &row[column];
+            cell.extra.is_some()
+                && cell.hyperlink().and_then(|link| cell_of_raw(link.uri())) == Some((id, RawPart::Input))
+        })
+        .collect()
 }
 
 /// Makes these cells of the cursor's line part of the prompt of command
@@ -773,7 +1012,12 @@ fn left_over<L>(term: &Term<L>, line: Line) -> bool {
 /// The marks on the cells of a line, from left to right.
 fn marks_on<L>(term: &Term<L>, line: Line) -> impl Iterator<Item = (u32, Part)> + '_ {
     let within = line >= term.topmost_line() && line <= term.bottommost_line();
-    within.then(|| &term.grid()[line]).into_iter().flatten().filter_map(|cell| cell_of(cell.hyperlink()?.uri()))
+    within
+        .then(|| &term.grid()[line])
+        .into_iter()
+        .flatten()
+        .filter(|cell| cell.extra.is_some())
+        .filter_map(|cell| cell_of(cell.hyperlink()?.uri()))
 }
 
 /// Marks as left over what is marked for command `id` on the lines above
@@ -790,12 +1034,20 @@ fn marks_on<L>(term: &Term<L>, line: Line) -> impl Iterator<Item = (u32, Part)> 
 /// by what was written since. (A program that scrolls the screen again and
 /// again while a prompt is open can move a copy further than that. Shells
 /// don't.)
-fn forget_above<L>(term: &mut Term<L>, line: Line, id: u32, part: Option<Part>, reach: usize) {
+fn forget_above<L>(
+    term: &mut Term<L>,
+    line: Line,
+    id: u32,
+    part: Option<Part>,
+    reach: usize,
+    stop_at_left: bool,
+) -> bool {
     let reach = i32::try_from(reach).unwrap_or(i32::MAX);
     let top = term.topmost_line().max(Line(line.0.saturating_sub(reach)));
     let columns = term.columns();
-    let uri = link_of(id, Part::Left);
-    let left = alacritty_terminal::term::cell::Hyperlink::new(Some(uri.clone()), uri);
+    let left_kind = if part == Some(Part::Input) { RawPart::InputLeft } else { RawPart::FullLeft };
+    let mut left: Option<alacritty_terminal::term::cell::Hyperlink> = None;
+    let mut marked_any = false;
     let mut above = line - 1;
     while above >= top {
         // Lines that were made narrower can hold what is this command's beside
@@ -803,28 +1055,48 @@ fn forget_above<L>(term: &mut Term<L>, line: Line, id: u32, part: Option<Part>, 
         // of this prompt, joined into one line, or this prompt written where the
         // end of that still stood. What is this command's on such a line is left
         // over as on any other.
-        let (mut ours, mut others) = (false, false);
-        for (other, of) in marks_on(term, above) {
-            if of != Part::Left {
-                *if other == id { &mut ours } else { &mut others } = true;
+        let (mut ours, mut others, mut full_left, mut input_left) = (false, false, false, false);
+        let row: &mut alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell> = &mut term.grid_mut()[above];
+        for column in 0..columns {
+            let cell = &mut row[Column(column)];
+            if cell.extra.is_none() {
+                continue;
+            }
+            let Some((other, raw)) = cell.hyperlink().and_then(|link| cell_of_raw(link.uri())) else {
+                continue;
+            };
+            match raw {
+                RawPart::Prompt | RawPart::Input => {
+                    if other == id {
+                        ours = true;
+                        let of = raw.as_part();
+                        if part.is_none_or(|wanted| wanted == of) {
+                            let link = left.get_or_insert_with(|| {
+                                let uri = link_of_raw(id, left_kind);
+                                alacritty_terminal::term::cell::Hyperlink::new(Some(uri.clone()), uri)
+                            });
+                            cell.set_hyperlink(Some(link.clone()));
+                            marked_any = true;
+                        }
+                    } else {
+                        others = true;
+                    }
+                },
+                RawPart::FullLeft if other == id => full_left = true,
+                RawPart::InputLeft if other == id => input_left = true,
+                RawPart::FullLeft | RawPart::InputLeft => {},
             }
         }
-        if ours {
-            let row = &mut term.grid_mut()[above];
-            for column in (0..columns).map(Column) {
-                let marked = row[column].hyperlink().and_then(|link| cell_of(link.uri()));
-                let wanted = |of: Part| of != Part::Left && part.is_none_or(|part| part == of);
-                if marked.is_some_and(|(other, of)| other == id && wanted(of)) {
-                    row[column].set_hyperlink(Some(left.clone()));
-                }
-            }
-        }
-        // a line that is all another command's: nothing of this one is above it
-        if others && !ours {
+        // A line that is all another command's: nothing of this one is above it.
+        // Likewise a line already stamped left-over by an earlier sweep when the
+        // cursor has not moved upward since then.
+        let already_cleared = stop_at_left && (full_left || (part == Some(Part::Input) && input_left));
+        if !ours && (others || already_cleared) {
             break;
         }
         above -= 1;
     }
+    marked_any
 }
 
 /// The first and the last of the lines around `line` that are the command's
@@ -871,7 +1143,8 @@ fn typed<L>(term: &Term<L>, id: u32) -> Option<String> {
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let input = cell.hyperlink().and_then(|link| cell_of(link.uri())) == Some((id, Part::Input));
+            let input = cell.extra.is_some()
+                && cell.hyperlink().and_then(|link| cell_of_raw(link.uri())) == Some((id, RawPart::Input));
             if input {
                 any = true;
                 text.push(cell.c);
@@ -906,7 +1179,9 @@ pub fn typing<L>(log: &Log, term: &Term<L>) -> Option<String> {
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            if cell.hyperlink().and_then(|link| cell_of(link.uri())) == Some((id, Part::Input)) {
+            if cell.extra.is_some()
+                && cell.hyperlink().and_then(|link| cell_of_raw(link.uri())) == Some((id, RawPart::Input))
+            {
                 let after = line > cursor.line || (line == cursor.line && column >= cursor.column.0);
                 if after && cell.c != ' ' {
                     return None;

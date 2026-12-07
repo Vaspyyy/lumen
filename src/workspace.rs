@@ -20,12 +20,12 @@ use crate::actions::{
     NextTab, OpenPulse, PreviousTab, SplitDown, SplitRight, ToggleZoomPane,
 };
 use crate::commands::Note;
-use crate::config::{Config, ImageFit, TabPosition};
+use crate::config::{Config, ImageFit, TabFolder, TabPosition};
 use crate::editor;
 use crate::element::Metrics;
 use crate::pulse::{Pulse, Use};
 use crate::slash::Slash;
-use crate::terminal::{CommandEvent, Env, Spawn, Terminal};
+use crate::terminal::{CommandEvent, Env, Spawn, Started, Terminal};
 use crate::view::{TerminalView, ViewEvent};
 
 type Pane = Entity<TerminalView>;
@@ -281,6 +281,8 @@ pub struct Workspace {
     spare: Option<Spare>,
     /// The wait before the spare is looked at again.
     spare_refresh: Option<Task<()>>,
+    /// When `ViewEvent::Output` last checked the active pane's cwd for `TabFolder::Current`.
+    spare_cwd_checked: Instant,
     /// Something said in passing at the bottom of the window, and the wait
     /// until it goes away.
     notice: Option<SharedString>,
@@ -289,6 +291,8 @@ pub struct Workspace {
     title: String,
     /// The shells of its panes, as pulse was last told.
     shells: Vec<u32>,
+    /// Whether this window last told pulse that it needs live readings.
+    pulse_needed: bool,
     /// The notifications each pane had on the desktop.
     noted: HashMap<EntityId, Noted>,
     /// The folder the window was opened in: where `Ctrl+Shift+N` opens the next one.
@@ -341,10 +345,12 @@ impl Workspace {
             subscriptions: HashMap::new(),
             spare: None,
             spare_refresh: None,
+            spare_cwd_checked: Instant::now() - Duration::from_secs(1),
             notice: None,
             notice_end: None,
             title: String::new(),
             shells: Vec::new(),
+            pulse_needed: false,
             noted: HashMap::new(),
             home: spawn.cwd.clone(),
             env: spawn.env.clone(),
@@ -374,12 +380,14 @@ impl Workspace {
             // what pulse says is shown on the tabs and in the title bar
             this._observers.push(cx.observe(&monitor, |this, _, cx| {
                 this.sample(cx);
-                cx.notify();
+                if cx.global::<Config>().tab_bar(this.tabs.len()) {
+                    cx.notify();
+                }
             }));
             let id = cx.entity_id();
             this._observers.push(cx.on_release(move |_, cx| {
                 if let Some(monitor) = cx.try_global::<Pulse>().map(|pulse| pulse.0.clone()) {
-                    monitor.update(cx, |monitor, _| monitor.forget(id));
+                    monitor.update(cx, |monitor, cx| monitor.forget(id, cx));
                 }
             }));
         }
@@ -404,6 +412,10 @@ impl Workspace {
         let area = size(viewport.width * share.0, (viewport.height - bar) * share.1);
         let grid = Metrics::new(config, 1., window).grid(area, config);
         let started = Terminal::start(spawn, config, grid)?;
+        Ok(self.attach(started, window, cx))
+    }
+
+    fn attach(&mut self, started: Started, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         let pane = cx.new(|cx| TerminalView::new(started, window, cx));
         let subscription = cx.subscribe_in(&pane, window, |this, pane, event: &ViewEvent, window, cx| match event {
             ViewEvent::Closed => this.close_pane(&pane.clone(), window, cx),
@@ -415,12 +427,21 @@ impl Workspace {
             // a shell that never sets a title still prints a prompt after `cd`
             ViewEvent::Output => {
                 // the images the program replaced or scrolled away are freed here, drawn or not
-                let images = pane.read(cx).terminal.read(cx).images.lock().unwrap().take_dropped(false);
-                for image in images {
-                    let _ = window.drop_image(image);
+                let images_shared = &pane.read(cx).terminal.read(cx).images;
+                if images_shared.has_dropped() {
+                    let images = images_shared.lock().unwrap().take_dropped(false);
+                    for image in images {
+                        let _ = window.drop_image(image);
+                    }
                 }
-                if this.spare.as_ref().is_some_and(|spare| spare.cwd != this.spawn_tab(cx).cwd) {
-                    this.refresh_spare_soon(window, cx);
+                if cx.global::<Config>().new_tab_folder == TabFolder::Current
+                    && this.spare.is_some()
+                    && this.spare_cwd_checked.elapsed() >= Duration::from_millis(500)
+                {
+                    this.spare_cwd_checked = Instant::now();
+                    if this.spare.as_ref().is_some_and(|spare| spare.cwd != this.spawn_tab(cx).cwd) {
+                        this.refresh_spare_soon(window, cx);
+                    }
                 }
             },
             ViewEvent::Notice(text) => this.say(text.clone(), cx),
@@ -428,9 +449,13 @@ impl Workspace {
             ViewEvent::Edit { path, line, column } => this.edit(path, *line, *column, window, cx),
             ViewEvent::Bell => this.tell(pane, News::Bell, window, cx),
             ViewEvent::Notify(note) => this.note(pane, note, window, cx),
-            ViewEvent::Command(CommandEvent::Started) => cx.notify(),
+            ViewEvent::Command(CommandEvent::Started) => {
+                this.sync_pulse(cx);
+                cx.notify();
+            },
             ViewEvent::Command(CommandEvent::Ended { failed }) => {
-                this.tell(pane, if *failed { News::Failed } else { News::Done }, window, cx)
+                this.sync_pulse(cx);
+                this.tell(pane, if *failed { News::Failed } else { News::Done }, window, cx);
             },
             ViewEvent::Focused => {
                 if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.root.contains(pane))
@@ -443,7 +468,7 @@ impl Workspace {
             },
         });
         self.subscriptions.insert(pane.entity_id(), subscription);
-        Ok(pane)
+        pane
     }
 
     /// Opens a line of a file in the editor: in a tab if the editor runs in
@@ -598,15 +623,43 @@ impl Workspace {
             tab.root.panes(&mut panes);
         }
         for pane in panes {
-            if let Some(found) = Self::pane_use(&pane, cx) {
-                pane.read(cx).terminal.read(cx).commands.lock().unwrap().sample(found.memory);
+            let terminal = pane.read(cx).terminal.read(cx);
+            if terminal.has_commands()
+                && let Some(found) = Self::pane_use(&pane, cx)
+            {
+                terminal.commands.lock().unwrap().sample(found.memory);
             }
+        }
+    }
+
+    fn has_running_command(&self, cx: &App) -> bool {
+        let mut panes = Vec::new();
+        for tab in &self.tabs {
+            tab.root.panes(&mut panes);
+        }
+        panes.iter().any(|pane| {
+            let terminal = pane.read(cx).terminal.read(cx);
+            terminal.has_commands() && terminal.commands.lock().unwrap().running().is_some()
+        })
+    }
+
+    fn sync_pulse(&mut self, cx: &mut Context<Self>) {
+        let shells = self.shell_pids(cx);
+        let needed = cx.global::<Config>().tab_bar(self.tabs.len()) || self.has_running_command(cx);
+        if shells == self.shells && needed == self.pulse_needed {
+            return;
+        }
+        self.shells = shells.clone();
+        self.pulse_needed = needed;
+        if let Some(monitor) = cx.try_global::<Pulse>().map(|pulse| pulse.0.clone()) {
+            let id = cx.entity_id();
+            monitor.update(cx, |monitor, cx| monitor.sync_window(id, shells, needed, cx));
         }
     }
 
     /// The monitor itself, in a tab: what a click on the title bar's light opens.
     fn open_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let program = cx.try_global::<Pulse>().and_then(|pulse| pulse.0.read(cx).program().map(Path::to_path_buf));
+        let program = cx.try_global::<Pulse>().and_then(|pulse| pulse.0.read(cx).resolve_program());
         let program = program.map_or_else(|| "pulse".to_string(), |program| program.to_string_lossy().into_owned());
         let spawn = Spawn { cwd: dirs::home_dir(), command: Some(vec![program]), env: self.pane_env(cx) };
         match self.open(spawn, (1., 1.), true, window, cx) {
@@ -639,6 +692,7 @@ impl Workspace {
             Tab { id: self.next_id, root: Node::Leaf(pane.clone()), active: pane, zoomed: false, news: None },
         );
         self.activate(at, window, cx);
+        self.sync_pulse(cx);
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -675,11 +729,10 @@ impl Workspace {
     /// Where a new tab starts: in the folder `new_tab_folder` names, or where a split
     /// would.
     fn spawn_tab(&self, cx: &App) -> Spawn {
-        let mut spawn = self.spawn_here(cx);
         if let Some(folder) = cx.global::<Config>().new_tab_folder.folder() {
-            spawn.cwd = Some(folder);
+            return Spawn { cwd: Some(folder), command: None, env: self.pane_env(cx) };
         }
-        spawn
+        self.spawn_here(cx)
     }
 
     /// What `Ctrl+Shift+N` opens from here: a window in the folder this one was opened in,
@@ -749,6 +802,7 @@ impl Workspace {
             self.forget(&old.pane, window, cx);
         }
         self.refresh_spare_soon(window, cx);
+        self.sync_pulse(cx);
         self.say(said, cx);
     }
 
@@ -782,38 +836,58 @@ impl Workspace {
 
     /// Looks at the spare again in a moment: after the things that can make
     /// it unfit come in a burst (typing `cd`, dragging the window's edge).
+    /// PTY creation and shell `fork`/`exec` run on the background executor so the
+    /// main thread never stalls on a spare shell.
     fn refresh_spare_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !cx.global::<Config>().prewarm {
             return;
         }
         self.spare_refresh = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(400)).await;
-            let _ = this.update_in(cx, |this, window, cx| this.refresh_spare(window, cx));
+            let plan = this.update_in(cx, |this, window, cx| {
+                let config = cx.global::<Config>();
+                if !config.prewarm {
+                    return None;
+                }
+                let spawn = this.spawn_tab(cx);
+                let viewport = window.viewport_size();
+                let fits = this.spare.as_ref().is_some_and(|spare| {
+                    spare.cwd == spawn.cwd
+                        && spare.env == spawn.env
+                        && spare.born.elapsed() < SPARE_MAX_AGE
+                        && spare.viewport == viewport
+                });
+                if fits {
+                    return None;
+                }
+                let bar = if config.tab_bar(this.tabs.len() + 1) { px(TAB_BAR) } else { px(0.) };
+                let area = size(viewport.width, viewport.height - bar);
+                let grid = Metrics::new(config, 1., window).grid(area, config);
+                Some((spawn, config.clone(), grid, viewport))
+            });
+            let Ok(Some((spawn, config, grid, viewport))) = plan else {
+                return;
+            };
+            let (cwd, env) = (spawn.cwd.clone(), spawn.env.clone());
+            let started = cx.background_executor().spawn(async move { Terminal::start(spawn, &config, grid) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok(started) => {
+                    if !cx.global::<Config>().prewarm
+                        || window.viewport_size() != viewport
+                        || this.spawn_tab(cx).cwd != cwd
+                        || this.pane_env(cx) != env
+                    {
+                        return;
+                    }
+                    if let Some(old) = this.spare.take() {
+                        this.forget(&old.pane, window, cx);
+                    }
+                    let pane = this.attach(started, window, cx);
+                    this.spare = Some(Spare { pane, cwd, env, born: Instant::now(), viewport });
+                },
+                Err(e) => this.report("can't start a shell ahead of time", e),
+            });
         }));
-    }
-
-    /// Makes sure a spare is running that fits the next tab: started in the
-    /// folder a new tab starts in, for the window's current size, not long ago.
-    fn refresh_spare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let spawn = self.spawn_tab(cx);
-        let viewport = window.viewport_size();
-        let fits = self.spare.as_ref().is_some_and(|spare| {
-            spare.cwd == spawn.cwd
-                && spare.env == spawn.env
-                && spare.born.elapsed() < SPARE_MAX_AGE
-                && spare.viewport == viewport
-        });
-        if fits {
-            return;
-        }
-        if let Some(old) = self.spare.take() {
-            self.forget(&old.pane, window, cx);
-        }
-        let (cwd, env) = (spawn.cwd.clone(), spawn.env.clone());
-        match self.open(spawn, (1., 1.), true, window, cx) {
-            Ok(pane) => self.spare = Some(Spare { pane, cwd, env, born: Instant::now(), viewport }),
-            Err(e) => self.report("can't start a shell ahead of time", e),
-        }
     }
 
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
@@ -847,6 +921,7 @@ impl Workspace {
         tab.active = pane.clone();
         tab.zoomed = false;
         window.focus(&pane.focus_handle(cx), cx);
+        self.sync_pulse(cx);
         cx.notify();
     }
 
@@ -874,6 +949,7 @@ impl Workspace {
             let focus = self.tabs[index].active.focus_handle(cx);
             window.focus(&focus, cx);
         }
+        self.sync_pulse(cx);
         cx.notify();
     }
 
@@ -894,12 +970,14 @@ impl Workspace {
             self.active
         };
         self.activate(next, window, cx);
+        self.sync_pulse(cx);
     }
 
     fn step_tab(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.tabs.len() as isize;
         let next = (self.active as isize + by).rem_euclid(count) as usize;
         self.activate(next, window, cx);
+        self.sync_pulse(cx);
     }
 
     fn move_tab(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -1460,7 +1538,7 @@ impl Render for Workspace {
         // the picture is part of the background, as see-through as it is (a file that
         // isn't there draws nothing, and leaves the background as it was)
         let (strength, fit) = (config.window.background_image_opacity, config.window.background_image_fit);
-        let picture = config.window.background_image().filter(|path| path.is_file());
+        let picture = config.existing_background_image().cloned();
         let under = match fit {
             // a picture over all of the window: the two together let through what `opacity` says
             ImageFit::Cover | ImageFit::Fill if picture.is_some() => under_picture(opacity, strength),
@@ -1495,15 +1573,6 @@ impl Render for Workspace {
         if let Some(title) = title.filter(|title| *title != self.title) {
             window.set_window_title(&title);
             self.title = title;
-        }
-        // pulse is told which shells there are, whenever panes have come or gone
-        let shells = self.shell_pids(cx);
-        if shells != self.shells {
-            self.shells = shells.clone();
-            if let Some(monitor) = cx.try_global::<Pulse>().map(|pulse| pulse.0.clone()) {
-                let id = cx.entity_id();
-                monitor.update(cx, |monitor, _| monitor.want(id, shells));
-            }
         }
         window.set_client_inset(px(if frame.floating() { SHADOW } else { 0. }));
         window.set_client_corner_radii(corners);

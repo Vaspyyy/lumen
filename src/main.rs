@@ -279,11 +279,100 @@ fn apply_config(cx: &mut App) {
 }
 
 /// Takes on the config file whenever it is saved, without a restart.
+/// Uses Linux inotify on a parked thread for zero idle wakeups; falls back to polling if unavailable.
 fn watch_config(cx: &mut App) {
+    use futures::StreamExt;
+
+    let path = Config::path();
+    let Some(dir) = path.parent().map(std::path::Path::to_path_buf) else {
+        return;
+    };
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    // SAFETY: `inotify_init1` is a standard Linux syscall returning a file descriptor or -1.
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    if fd >= 0 {
+        let _ = std::thread::Builder::new().name("config-watch".into()).spawn(move || {
+            use std::os::unix::ffi::OsStrExt;
+            const MASK: u32 = libc::IN_CLOSE_WRITE
+                | libc::IN_MOVED_TO
+                | libc::IN_CREATE
+                | libc::IN_DELETE
+                | libc::IN_MOVED_FROM
+                | libc::IN_DELETE_SELF
+                | libc::IN_MOVE_SELF;
+            let add_watch = |target: &std::path::Path| -> i32 {
+                let Ok(cpath) = std::ffi::CString::new(target.as_os_str().as_bytes()) else {
+                    return -1;
+                };
+                // SAFETY: `fd` is a valid inotify descriptor and `cpath` is NUL-terminated.
+                unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), MASK) }
+            };
+            let dir_wd = add_watch(&dir);
+            let mut ancestor_wd = -1;
+            if dir_wd < 0 {
+                let mut parent = dir.parent();
+                while let Some(candidate) = parent {
+                    let wd = add_watch(candidate);
+                    if wd >= 0 {
+                        ancestor_wd = wd;
+                        break;
+                    }
+                    parent = candidate.parent();
+                }
+            }
+            if dir_wd < 0 && ancestor_wd < 0 {
+                // SAFETY: Closing our owned file descriptor before exiting.
+                unsafe { libc::close(fd) };
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: `fd` is open and `buf` is writable for `buf.len()` bytes.
+                let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if read < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if read == 0 {
+                    break;
+                }
+                // Re-attach to `dir` if it was just created or replaced.
+                let _ = add_watch(&dir);
+                if tx.unbounded_send(()).is_err() {
+                    break;
+                }
+            }
+            // SAFETY: Closing our owned file descriptor on thread exit.
+            unsafe { libc::close(fd) };
+        });
+        cx.spawn(async move |cx| {
+            let mut seen = Config::modified();
+            while rx.next().await.is_some() {
+                while rx.try_recv().is_ok() {}
+                let now = Config::modified();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                cx.update(|cx| {
+                    let config = cx.global::<Config>().reloaded();
+                    cx.set_global(config);
+                    apply_config(cx);
+                    cx.refresh_windows();
+                });
+            }
+        })
+        .detach();
+        return;
+    }
+
     cx.spawn(async move |cx| {
         let mut seen = Config::modified();
         loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
             let now = Config::modified();
             if now == seen {
                 continue;
