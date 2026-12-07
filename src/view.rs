@@ -1,107 +1,74 @@
-//! A terminal on screen: its keyboard, mouse, selection, clipboard, links
-//! and search.
+//! One terminal pane: keyboard, mouse, selection, clipboard, links, command marks,
+//! cursor blink timer, smooth glide, zoom, and scrollback search.
 
-use std::cell::{Cell, RefCell};
-use std::ops::Range;
-use std::path::PathBuf;
-use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Direction, Line, Point as GridPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
-use alacritty_terminal::term::{Term, TermMode};
-use gpui::prelude::*;
-use gpui::{
-    App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
-    ExternalDragPayload, ExternalPaths, FileDragPaths, FocusHandle, Focusable, KeyContext, KeyDownEvent, KeyUpEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, TextRun, UTF16Selection, Window, div, font,
-    point, px, svg,
-};
+use unicode_width::UnicodeWidthChar;
 
-use crate::actions::{
-    Copy, CopyOutput, NextCommand, Paste, PreviousCommand, ScrollBottom, ScrollLineDown, ScrollLineUp, ScrollPageDown,
-    ScrollPageUp, ScrollTop, SendText, ToggleSearch, ZoomIn, ZoomOut, ZoomReset,
-};
+use crate::actions::Action;
 use crate::commands;
 use crate::config::Config;
-use crate::element::{Geometry, GridCache, GridView, MarkSpot, Motion, TerminalElement};
-use crate::keys::Press;
+use crate::element::{DrawParams, Geometry, Motion, PaneBuildOut, PaneCache, build_pane};
+use crate::fonts::FontSystem;
+use crate::keys::{self, Press};
 use crate::links::{self, Target};
-use crate::palette;
-use crate::pulse::{self, Pulse};
+use crate::mouse;
+use crate::pulse;
+use crate::render::{GpuQuad, Renderer};
 use crate::slash::{self, Slash};
-use crate::terminal::{CommandEvent, Listener, Started, Terminal, TerminalEvent};
-use crate::{keys, mouse};
+use crate::terminal::{CommandEvent, Started, Terminal, TerminalEvent};
+use crate::ui_types::{Bounds, CursorStyle, Keystroke, Modifiers, MouseButton, Pixels, Point};
+use crate::vt::{Flags, Line, Match, Scroll, SelectionType, Side, Term, TermMode};
 
+static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
+
+const MAX_MATCHES: usize = 5000;
+const AWAKE: Duration = Duration::from_millis(300);
+
+/// Actions requested from the enclosing [`crate::workspace::Workspace`] / event loop.
 pub enum ViewEvent {
-    /// The program ended: the pane can go.
     Closed,
-    /// The title changed.
     Title,
-    /// The program printed something.
     Output,
-    /// The pane was clicked or otherwise took the keyboard.
-    Focused,
-    /// The program rang the bell.
     Bell,
-    /// A command was sent off, or one ended.
     Command(CommandEvent),
-    /// Something to tell the user in passing: a file was copied.
     Notice(String),
-    /// A line in a file is to be opened in the editor.
-    Edit { path: PathBuf, line: u32, column: Option<u32> },
-    /// The program has something to tell the user.
+    Edit {
+        path: PathBuf,
+        line: u32,
+        column: Option<u32>,
+    },
     Notify(commands::Note),
-    /// A slash word of lumen's was typed at the prompt: see [`crate::slash`].
     Slash(Slash),
+    CopyClipboard(String),
+    CopyPrimary(String),
+    RequestPasteClipboard,
+    RequestPastePrimary,
+    /// Copy file URI (`glint-copy:`) to system clipboard.
+    CopyFile(PathBuf),
+    /// Insert command text into prompt (`lumen-prompt:`).
+    PromptInsert(String),
+    Osc52Load(u8),
 }
 
-/// A line of the screen, as it is read for what its text names: taken while
-/// the terminal is locked, and looked at after.
-struct Seen {
-    /// Each character with the column it stands in, and whether it is a wide one.
-    cells: Vec<(usize, char, bool)>,
-    /// The character under the mouse.
-    at: usize,
-    /// The folder the command that printed the line ran in, where the shell told of it.
-    folder: Option<PathBuf>,
+/// Active scrollback search state.
+pub struct Search {
+    pub query: String,
+    pub matches: Vec<Match>,
+    pub current: Option<usize>,
+    pub generation: u64,
+    dirty_at: Option<Instant>,
 }
 
-impl Seen {
-    /// The line with the character at `col`. None where there is nothing but space.
-    fn at(term: &Term<Listener>, terminal: &Terminal, line: Line, col: usize) -> Option<Seen> {
-        let cells: Vec<(usize, char, bool)> = term.grid()[line]
-            .into_iter()
-            .enumerate()
-            .filter(|(_, cell)| !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER))
-            .map(|(col, cell)| (col, cell.c, cell.flags.contains(Flags::WIDE_CHAR)))
-            .collect();
-        let at = cells.iter().rposition(|&(cell_col, ..)| cell_col <= col)?;
-        if cells[at].1.is_whitespace() {
-            return None;
-        }
-        // The folder is asked for only where the text may name a file in it: every
-        // line up to the command's prompt is read for it, with the terminal locked.
-        let text: Vec<char> = cells.iter().map(|&(_, c, _)| c).collect();
-        let mut wanted = false;
-        let _ = links::in_text(&text, at, |name| {
-            wanted = !name.starts_with(['/', '~']);
-            None
-        });
-        let log = terminal.commands.lock().unwrap();
-        // A shell that marks no commands has none to ask, and all of the scrollback
-        // would be searched for one.
-        let printed_by = if !wanted || log.is_empty() { None } else { commands::printed(term, line) };
-        let folder = printed_by.and_then(|place| log.get(place.id)?.cwd.clone());
-        Some(Seen { cells, at, folder })
-    }
+/// Link currently hovered by the mouse pointer.
+#[derive(Clone, PartialEq)]
+pub struct Hover {
+    pub target: Target,
+    pub segments: Vec<(usize, usize, usize)>,
 }
 
-/// What the disk last said about a path.
 struct Found {
     name: String,
     folder: Option<PathBuf>,
@@ -109,1568 +76,1040 @@ struct Found {
     at: Instant,
 }
 
-/// A link the mouse is on.
-#[derive(Clone, PartialEq)]
-pub struct Hover {
-    pub target: Target,
-    /// The cells it covers on screen: row, column and length of each
-    /// stretch. A link that wraps has more than one.
-    pub segments: Vec<(usize, usize, usize)>,
-}
-
-/// A search through the scrollback.
-pub struct Search {
-    pub query: String,
-    /// Oldest first.
-    pub matches: Rc<[Match]>,
-    /// The match the view is on.
-    pub current: Option<usize>,
-    /// How many lines were above the screen when the matches were found:
-    /// what tells how far they have moved up since.
-    history: usize,
-}
-
-/// More matches than this are not kept: the newest are.
-const MAX_MATCHES: usize = 5000;
-
-/// How long a pane has had the keyboard, and its window been in front,
-/// before a click on a command for the prompt is taken for one.
-const AWAKE: Duration = Duration::from_millis(300);
-
-/// A file being dragged out of a listing.
-#[derive(Clone)]
-pub struct DraggedFile {
-    pub path: PathBuf,
-    /// The pane it is dragged from, and where its name is there.
-    from: gpui::EntityId,
-    name_at: Vec<Bounds<Pixels>>,
-}
-
-/// What is under the mouse while a file is dragged.
-struct FileGhost(SharedString);
-
-impl Render for FileGhost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = cx.global::<Config>();
-        div()
-            .px(px(10.))
-            .py(px(5.))
-            .rounded(px(8.))
-            .bg(config.colors.primary.background.hsla().opacity(0.92))
-            .border_1()
-            .border_color(config.accent().opacity(0.6))
-            .text_size(px(config.font.ui_size))
-            .text_color(config.ui().text.opacity(0.92))
-            .font_family(crate::fonts::ui())
-            .child(self.0.clone())
-    }
-}
-
 pub struct TerminalView {
-    pub terminal: Entity<Terminal>,
-    pub focus: FocusHandle,
-    geometry: Rc<Cell<Option<Geometry>>>,
-    grid_cache: Rc<RefCell<GridCache>>,
-    grid: Entity<GridView>,
-    zoom: f32,
-    /// A selection is being dragged out.
+    pub id: u64,
+    pub terminal: Terminal,
+    pub cache: PaneCache,
+    pub geometry: Option<Geometry>,
+    pub zoom: f32,
     selecting: bool,
-    /// The cell the last mouse report was for, so a move within a cell says nothing.
     reported_cell: Option<(usize, usize)>,
-    /// Wheel movement that hasn't added up to a line yet.
     scroll_rest: f32,
     last_input: Instant,
     blink_on: bool,
-    /// When the blink last changed halves: the cursor fades from there.
     blink_at: Instant,
-    motion: Rc<Cell<Motion>>,
-    /// Text an input method is still composing.
-    composing: Option<String>,
-    /// When a slash word was last taken at the prompt: an Enter right after, with no
-    /// other key between, while the line the shell is clearing still shows it, isn't
-    /// taken again.
+    next_blink: Option<Instant>,
+    motion: Motion,
+    pub composing: Option<String>,
     slash_at: Option<Instant>,
-    /// Where the mouse is, while it is over this pane.
     mouse: Option<Point<Pixels>>,
     hover_checked: Instant,
     modifiers: Modifiers,
-    hover: Option<Hover>,
-    /// When the pane last got the keyboard, or its window came to the front.
+    pub hover: Option<Hover>,
     awake: Instant,
-    /// The mouse went down on a link in a pane that was already being worked in.
     armed: bool,
-    /// The path that was last looked up for a link in plain text.
-    found: RefCell<Option<Found>>,
-    /// Where the marks of the commands on screen are, as of the last frame.
-    marks: Rc<RefCell<Vec<MarkSpot>>>,
-    /// The command whose mark the mouse is on.
-    hovered_mark: Option<u32>,
-    /// The keys whose press went to the program, and whose release may too.
+    found: Option<Found>,
+    pub hovered_mark: Option<u32>,
     keys_down: Vec<String>,
-    search: Option<Search>,
-    /// The wait before the matches are looked for again after new output.
-    search_refresh: Option<Task<()>>,
-    _blink: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl EventEmitter<ViewEvent> for TerminalView {}
-
-impl Focusable for TerminalView {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
+    pub search: Option<Search>,
+    search_gen_seq: u64,
+    term_events_scratch: Vec<TerminalEvent>,
 }
 
 impl TerminalView {
-    pub fn new(started: Started, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let terminal = cx.new(|cx| Terminal::new(started, cx));
-        let focus = cx.focus_handle();
-        let geometry = Rc::new(Cell::new(None));
-        let marks = Rc::new(RefCell::new(Vec::new()));
-        let grid_cache = Rc::new(RefCell::new(GridCache::default()));
-        let grid = {
-            let terminal = terminal.clone();
-            let geometry = geometry.clone();
-            let marks = marks.clone();
-            let grid_cache = grid_cache.clone();
-            cx.new(move |_| GridView::new(terminal, geometry, marks, grid_cache))
-        };
-        let subscriptions = vec![
-            cx.observe(&terminal, |this, _, cx| {
-                // what is under the mouse, and what the search finds, may have changed
-                if this.mouse.is_some() && this.hover_checked.elapsed() >= Duration::from_millis(50) {
-                    this.hover_checked = Instant::now();
-                    this.update_hover(cx);
-                }
-                this.refresh_search_soon(cx);
-                this.grid.update(cx, |_, cx| cx.notify());
-                cx.emit(ViewEvent::Output);
-                cx.notify();
-            }),
-            cx.subscribe(&terminal, |_, _, event: &TerminalEvent, cx| match event {
-                TerminalEvent::Title => cx.emit(ViewEvent::Title),
-                TerminalEvent::Exited => cx.emit(ViewEvent::Closed),
-                TerminalEvent::Bell => cx.emit(ViewEvent::Bell),
-                TerminalEvent::Command(event) => cx.emit(ViewEvent::Command(*event)),
-                TerminalEvent::Notify(note) => cx.emit(ViewEvent::Notify(note.clone())),
-            }),
-            cx.on_focus(&focus, window, |this, window, cx| {
-                let _ = this.touch();
-                this.awake = Instant::now();
-                this.sync_blink(window, cx);
-                this.report_focus(true, cx);
-                cx.emit(ViewEvent::Focused);
-                cx.notify();
-            }),
-            cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
-                    this.awake = Instant::now();
-                }
-                this.sync_blink(window, cx);
-                // a command for the prompt is a link only in the window that is worked in
-                cx.notify();
-            }),
-            cx.on_blur(&focus, window, |this, window, cx| {
-                this.sync_blink(window, cx);
-                this.report_focus(false, cx);
-                cx.notify();
-            }),
-            cx.observe_global::<Config>(|this, cx| {
-                this.terminal.read(cx).configure(cx.global::<Config>());
-                this.dirty_grid(cx);
-                cx.notify();
-            }),
-        ];
-        let mut view = TerminalView {
-            terminal,
-            focus,
-            geometry,
-            grid_cache,
-            grid,
-            zoom: 1.,
+    pub fn new(started: Started, config: &Config) -> Self {
+        let now = Instant::now();
+        let next_blink = config.cursor.blink.then(|| now + Duration::from_millis(config.cursor.blink_interval));
+        Self {
+            id: NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed),
+            terminal: started.into_terminal(),
+            cache: PaneCache::default(),
+            geometry: None,
+            zoom: 1.0,
             selecting: false,
             reported_cell: None,
-            scroll_rest: 0.,
-            last_input: Instant::now(),
+            scroll_rest: 0.0,
+            last_input: now,
             blink_on: true,
-            blink_at: Instant::now() - Duration::from_secs(1),
-            motion: Rc::default(),
-            // for a screenshot of composed text, where there is no input method to compose it
-            composing: std::env::var("LUMEN_COMPOSING").ok().filter(|_| crate::preview()),
+            blink_at: now,
+            next_blink,
+            motion: Motion::default(),
+            composing: None,
             slash_at: None,
             mouse: None,
-            hover_checked: Instant::now() - Duration::from_secs(1),
+            hover_checked: now,
             modifiers: Modifiers::default(),
             hover: None,
-            awake: Instant::now(),
+            awake: now,
             armed: false,
-            found: RefCell::new(None),
-            marks,
+            found: None,
             hovered_mark: None,
             keys_down: Vec::new(),
             search: None,
-            search_refresh: None,
-            _blink: None,
-            _subscriptions: subscriptions,
+            search_gen_seq: 1,
+            term_events_scratch: Vec::new(),
+        }
+    }
+
+    pub fn focused(&mut self, config: &Config) {
+        let now = Instant::now();
+        self.awake = now;
+        self.blink_on = true;
+        self.blink_at = now;
+        self.arm_blink(config, true, now);
+        if self.terminal.mode().contains(TermMode::FOCUS_IN_OUT) {
+            self.terminal.write(&b"\x1b[I"[..]);
+        }
+    }
+
+    pub fn blurred(&mut self) {
+        self.next_blink = None;
+        self.selecting = false;
+        self.armed = false;
+        if self.terminal.mode().contains(TermMode::FOCUS_IN_OUT) {
+            self.terminal.write(&b"\x1b[O"[..]);
+        }
+    }
+
+    pub fn configure(&mut self, config: &Config, is_focused: bool) {
+        self.terminal.configure(config);
+        self.arm_blink(config, is_focused, Instant::now());
+    }
+
+    fn arm_blink(&mut self, config: &Config, is_focused: bool, now: Instant) {
+        let wants = is_focused && config.cursor.blink && self.terminal.mode().contains(TermMode::CURSOR_BLINKING);
+        self.next_blink = wants.then(|| now + Duration::from_millis(config.cursor.blink_interval));
+    }
+
+    /// Nearest timer deadline for cursor blink toggle or deferred search refresh.
+    pub fn next_deadline(&self, is_focused: bool, config: &Config) -> Option<Instant> {
+        let blink = if is_focused && config.cursor.blink && self.terminal.mode().contains(TermMode::CURSOR_BLINKING) {
+            self.next_blink
+        } else {
+            None
         };
-        view.sync_blink(window, cx);
-        view
+        let search = self.search.as_ref().and_then(|s| s.dirty_at);
+        match (blink, search) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
-    fn dirty_grid(&self, cx: &mut Context<Self>) {
-        let zoom = self.zoom;
-        let hovered_mark = self.hovered_mark;
-        let search = self.search.as_ref().map(|search| (search.matches.clone(), search.current));
-        self.grid.update(cx, |grid, cx| {
-            grid.zoom = zoom;
-            grid.hovered_mark = hovered_mark;
-            grid.search = search;
-            cx.notify();
-        });
-    }
-
-    /// Runs the cursor blink timer only while blink is enabled and this pane owns active focus.
-    fn sync_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let active = cx.global::<Config>().cursor.blink && self.focus.is_focused(window) && window.is_window_active();
-        if !active {
-            self._blink = None;
-            if !self.blink_on {
-                self.blink_on = true;
-                self.blink_at = Instant::now() - Duration::from_secs(1);
-            }
-            return;
-        }
-        if self._blink.is_some() {
-            return;
-        }
-        let first = Duration::from_millis(cx.global::<Config>().cursor.blink_interval);
-        self._blink = Some(cx.spawn(async move |this, cx| {
-            let mut interval = first;
-            loop {
-                cx.background_executor().timer(interval).await;
-                let next = this.update(cx, |this, cx| {
-                    let cursor = &cx.global::<Config>().cursor;
-                    if !cursor.blink {
-                        this._blink = None;
-                        return None;
-                    }
-                    let next = Duration::from_millis(cursor.blink_interval);
-                    // typing holds the cursor lit
-                    let on = !this.blink_on || this.last_input.elapsed() < Duration::from_millis(500);
-                    if on != this.blink_on {
-                        this.blink_on = on;
-                        this.blink_at = Instant::now();
-                        cx.notify();
-                    }
-                    Some(next)
-                });
-                match next {
-                    Ok(Some(next)) => interval = next,
-                    _ => break,
+    /// Advances blink toggle and debounced search refresh. Returns `true` if a redraw is needed.
+    pub fn tick(&mut self, now: Instant, is_focused: bool, config: &Config) -> bool {
+        let mut dirty = false;
+        if is_focused && config.cursor.blink && self.terminal.mode().contains(TermMode::CURSOR_BLINKING) {
+            if let Some(at) = self.next_blink
+                && now >= at
+            {
+                let interval = Duration::from_millis(config.cursor.blink_interval);
+                if now.saturating_duration_since(self.last_input) >= interval {
+                    self.blink_on = !self.blink_on;
+                    self.blink_at = now;
+                    dirty = true;
+                } else {
+                    self.blink_on = true;
                 }
+                self.next_blink = Some(now + interval);
             }
-        }));
+        } else {
+            self.next_blink = None;
+        }
+        if let Some(ref mut s) = self.search
+            && let Some(at) = s.dirty_at
+            && now >= at
+        {
+            s.dirty_at = None;
+            self.refresh_search();
+            dirty = true;
+        }
+        dirty
     }
 
-    /// Holds the cursor lit while typing; returns true only when waking from a dimmed half.
-    fn touch(&mut self) -> bool {
+    /// Drains PTY events and converts them into [`ViewEvent`]s. Returns `true` if redraw is needed.
+    pub fn drain_pty(&mut self, config: &Config, is_focused: bool, out: &mut Vec<ViewEvent>) -> bool {
+        self.term_events_scratch.clear();
+        self.terminal.drain_events(&mut self.term_events_scratch);
+        if self.term_events_scratch.is_empty() {
+            return false;
+        }
+        let mut redraw = false;
+        let mut events = std::mem::take(&mut self.term_events_scratch);
+        for ev in events.drain(..) {
+            match ev {
+                TerminalEvent::Wakeup => {
+                    redraw = true;
+                    out.push(ViewEvent::Output);
+                    if let Some(ref mut s) = self.search
+                        && !s.query.is_empty()
+                        && s.dirty_at.is_none()
+                    {
+                        s.dirty_at = Some(Instant::now() + Duration::from_millis(200));
+                    }
+                    // Throttled link hover re-check when pointer sits on this pane.
+                    let now = Instant::now();
+                    if self.mouse.is_some() && now.duration_since(self.hover_checked) >= Duration::from_millis(120) {
+                        self.hover_checked = now;
+                        self.update_hover();
+                    }
+                    self.arm_blink_if_needed(config, is_focused, now);
+                },
+                TerminalEvent::Title => {
+                    redraw = true;
+                    out.push(ViewEvent::Title);
+                },
+                TerminalEvent::Bell => out.push(ViewEvent::Bell),
+                TerminalEvent::Command(c) => {
+                    redraw = true;
+                    out.push(ViewEvent::Command(c));
+                },
+                TerminalEvent::Notify(note) => out.push(ViewEvent::Notify(note)),
+                TerminalEvent::ClipboardStore(target, text) => {
+                    if target == b'p' {
+                        out.push(ViewEvent::CopyPrimary(text));
+                    } else {
+                        out.push(ViewEvent::CopyClipboard(text));
+                    }
+                },
+                TerminalEvent::ClipboardLoad(target) => out.push(ViewEvent::Osc52Load(target)),
+                TerminalEvent::Exited => out.push(ViewEvent::Closed),
+            }
+        }
+        self.term_events_scratch = events;
+        redraw
+    }
+
+    fn arm_blink_if_needed(&mut self, config: &Config, is_focused: bool, now: Instant) {
+        let wants = is_focused && config.cursor.blink && self.terminal.mode().contains(TermMode::CURSOR_BLINKING);
+        if wants && self.next_blink.is_none() {
+            self.next_blink = Some(now + Duration::from_millis(config.cursor.blink_interval));
+        } else if !wants {
+            self.next_blink = None;
+        }
+    }
+
+    /// Writes typed bytes straight to the PTY without triggering a premature pre-echo redraw.
+    /// Returns `true` only if an active selection cleared or scrollback snapped to bottom.
+    pub fn send(&mut self, bytes: Vec<u8>, config: &Config) -> bool {
         let now = Instant::now();
         self.last_input = now;
-        if !self.blink_on {
-            self.blink_on = true;
-            self.blink_at = now;
+        let was_dim = !self.blink_on;
+        self.blink_on = true;
+        self.blink_at = now;
+        if config.cursor.blink {
+            self.next_blink = Some(now + Duration::from_millis(config.cursor.blink_interval));
+        }
+        let changed = self.terminal.prepare_input();
+        self.terminal.write(bytes);
+        changed || was_dim
+    }
+
+    pub fn paste_text(&mut self, text: &str, config: &Config) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let cleaned = text.replace("\r\n", "\r").replace('\n', "\r");
+        let bytes = if self.terminal.mode().contains(TermMode::BRACKETED_PASTE) {
+            let safe = cleaned.replace("\x1b[201~", "");
+            format!("\x1b[200~{safe}\x1b[201~").into_bytes()
+        } else {
+            cleaned.into_bytes()
+        };
+        self.send(bytes, config)
+    }
+
+    pub fn drop_files(&mut self, paths: &[PathBuf], config: &Config) -> bool {
+        let mut quoted = String::new();
+        for p in paths {
+            if !quoted.is_empty() {
+                quoted.push(' ');
+            }
+            quoted.push_str(&links::shell_quote(p));
+        }
+        if !quoted.is_empty() {
+            quoted.push(' ');
+        }
+        self.paste_text(&quoted, config)
+    }
+
+    pub fn handle_action(&mut self, action: &Action, config: &Config, out: &mut Vec<ViewEvent>) -> bool {
+        match action {
+            Action::Copy => {
+                if let Some(text) = self.terminal.selection_text() {
+                    out.push(ViewEvent::CopyClipboard(text));
+                }
+                false
+            },
+            Action::Paste => {
+                out.push(ViewEvent::RequestPasteClipboard);
+                false
+            },
+            Action::ScrollPageUp => {
+                self.terminal.scroll(Scroll::PageUp);
+                true
+            },
+            Action::ScrollPageDown => {
+                self.terminal.scroll(Scroll::PageDown);
+                true
+            },
+            Action::ScrollLineUp => {
+                self.terminal.scroll(Scroll::Delta(1));
+                true
+            },
+            Action::ScrollLineDown => {
+                self.terminal.scroll(Scroll::Delta(-1));
+                true
+            },
+            Action::ScrollTop => {
+                self.terminal.scroll(Scroll::Top);
+                true
+            },
+            Action::ScrollBottom => {
+                self.terminal.scroll(Scroll::Bottom);
+                true
+            },
+            Action::ZoomIn => {
+                self.zoom = (self.zoom * 1.1).min(4.0);
+                true
+            },
+            Action::ZoomOut => {
+                self.zoom = (self.zoom / 1.1).max(0.4);
+                true
+            },
+            Action::ZoomReset => {
+                self.zoom = 1.0;
+                true
+            },
+            Action::ToggleSearch => {
+                if self.search.is_some() {
+                    self.search = None;
+                } else {
+                    self.search_gen_seq += 1;
+                    self.search = Some(Search {
+                        query: String::new(),
+                        matches: Vec::new(),
+                        current: None,
+                        generation: self.search_gen_seq,
+                        dirty_at: None,
+                    });
+                }
+                true
+            },
+            Action::PreviousCommand => self.jump_command(true),
+            Action::NextCommand => self.jump_command(false),
+            Action::CopyOutput => {
+                self.copy_last_output(out);
+                false
+            },
+            Action::SendText(text) => self.send(text.as_bytes().to_vec(), config),
+            _ => false,
+        }
+    }
+
+    /// Handles a key press; routes to the search input when search is open.
+    pub fn key_down(
+        &mut self,
+        stroke: &Keystroke,
+        text: Option<&str>,
+        repeat: bool,
+        config: &Config,
+        out: &mut Vec<ViewEvent>,
+    ) -> bool {
+        if self.search.is_some() {
+            return self.search_key_down(stroke, text);
+        }
+        crate::lag::key(stroke, repeat);
+
+        // Check lumen slash word (`/settings`) on plain Enter at an open prompt.
+        if stroke.key == "enter"
+            && !stroke.modifiers.control
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.shift
+            && !stroke.modifiers.platform
+            && self.terminal.has_commands()
+            && !self.terminal.mode().contains(TermMode::ALT_SCREEN)
+            && self.slash_at.is_none_or(|t| t.elapsed() > Duration::from_millis(400))
+            && let Some(typed) = self.terminal.typing()
+            && let Some(cmd) = slash::parse(&typed)
+        {
+            self.slash_at = Some(Instant::now());
+            // Clear the prompt line in the shell so `/settings` isn't executed as a binary.
+            let changed = self.send(vec![0x15], config);
+            out.push(ViewEvent::Slash(cmd));
+            return changed;
+        }
+        if stroke.key != "enter" {
+            self.slash_at = None;
+        }
+
+        let mode = self.terminal.mode();
+        let press = if repeat { Press::Repeat } else { Press::Down };
+        let encoded = keys::encode(stroke, mode, press).or_else(|| {
+            if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
+                return None;
+            }
+            text.filter(|t| !t.is_empty()).map(|t| t.as_bytes().to_vec())
+        });
+        if let Some(bytes) = encoded {
+            if mode.contains(TermMode::REPORT_EVENT_TYPES) && !self.keys_down.contains(&stroke.key) {
+                self.keys_down.push(stroke.key.clone());
+            }
+            return self.send(bytes, config);
+        }
+        false
+    }
+
+    pub fn key_up(&mut self, stroke: &Keystroke, config: &Config) -> bool {
+        if self.search.is_some() {
+            return false;
+        }
+        let mode = self.terminal.mode();
+        if let Some(pos) = self.keys_down.iter().position(|k| k == &stroke.key) {
+            self.keys_down.remove(pos);
+            if let Some(bytes) = keys::encode(stroke, mode, Press::Up) {
+                return self.send(bytes, config);
+            }
+        }
+        false
+    }
+
+    pub fn ime_commit(&mut self, text: &str, config: &Config) -> bool {
+        self.composing = None;
+        if let Some(ref mut s) = self.search {
+            s.query.push_str(text);
+            self.refresh_search();
+            return true;
+        }
+        self.send(text.as_bytes().to_vec(), config)
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) -> bool {
+        if self.modifiers == modifiers {
+            return false;
+        }
+        self.modifiers = modifiers;
+        if self.mouse.is_some() {
+            return self.update_hover();
+        }
+        false
+    }
+
+    pub fn mouse_down(
+        &mut self,
+        button: MouseButton,
+        pos: Point<Pixels>,
+        click_count: u8,
+        modifiers: Modifiers,
+        config: &Config,
+        out: &mut Vec<ViewEvent>,
+    ) -> bool {
+        self.mouse = Some(pos);
+        self.modifiers = modifiers;
+
+        // Gutter OSC 133 command mark click: copies command output.
+        if button == MouseButton::Left
+            && let Some(spot) = self.cache.mark_spots.iter().find(|s| s.bounds.contains(pos)).copied()
+        {
+            self.copy_command_output(spot.id, out);
+            return false;
+        }
+
+        let Some(geom) = self.geometry else { return false };
+        let (col, row, right) = geom.cell_at(pos);
+        let side = if right { Side::Right } else { Side::Left };
+        let mode = self.terminal.mode();
+
+        // Forward to terminal application when mouse reporting is active (unless Shift bypasses it).
+        if mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift {
+            if let Some(code) = mouse::button_code(button) {
+                self.reported_cell = Some((col, row));
+                self.terminal.write(mouse::report(code, true, col, row, modifiers, mode));
+            }
+            return false;
+        }
+
+        if button == MouseButton::Middle {
+            out.push(ViewEvent::RequestPastePrimary);
+            return false;
+        }
+        if button != MouseButton::Left {
+            return false;
+        }
+
+        // Arm hovered link click (`Ctrl+click`, or direct click on `lumen-prompt:`/`glint-copy:` when awake).
+        let direct_link = self.hover.as_ref().is_some_and(|h| matches!(h.target, Target::Prompt(_) | Target::Copy(_)));
+        if (modifiers.control || direct_link) && self.hover.is_some() && self.awake.elapsed() >= AWAKE {
+            self.armed = true;
+            return false;
+        }
+
+        let ty = if click_count >= 3 {
+            SelectionType::Lines
+        } else if click_count == 2 {
+            SelectionType::Semantic
+        } else if modifiers.control {
+            SelectionType::Block
+        } else {
+            SelectionType::Simple
+        };
+        let pt = self.terminal.grid_point(col, row);
+        self.terminal.start_selection(ty, pt, side);
+        self.selecting = true;
+        let _ = config;
+        true
+    }
+
+    pub fn mouse_move(&mut self, pos: Point<Pixels>, inside: bool, modifiers: Modifiers) -> bool {
+        self.modifiers = modifiers;
+        if inside {
+            self.mouse = Some(pos);
+        } else {
+            self.mouse = None;
+        }
+        let Some(geom) = self.geometry else { return false };
+        let (col, row, right) = geom.cell_at(pos);
+        let mode = self.terminal.mode();
+
+        if inside && mode.intersects(TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG) && !modifiers.shift {
+            let want = mode.contains(TermMode::MOUSE_MOTION) || self.selecting;
+            if want && self.reported_cell != Some((col, row)) {
+                self.reported_cell = Some((col, row));
+                let btn = if self.selecting { 0 } else { mouse::NO_BUTTON };
+                self.terminal.write(mouse::report(btn + mouse::MOTION, true, col, row, modifiers, mode));
+            }
+            return false;
+        }
+
+        if self.selecting {
+            let pt = self.terminal.grid_point(col, row);
+            self.terminal.update_selection(pt, if right { Side::Right } else { Side::Left });
+            return true;
+        }
+
+        let prev_mark = self.hovered_mark;
+        self.hovered_mark =
+            if inside { self.cache.mark_spots.iter().find(|s| s.bounds.contains(pos)).map(|s| s.id) } else { None };
+        let mark_changed = self.hovered_mark != prev_mark;
+        let hover_changed = self.update_hover();
+        mark_changed || hover_changed
+    }
+
+    pub fn mouse_up(
+        &mut self,
+        button: MouseButton,
+        pos: Point<Pixels>,
+        modifiers: Modifiers,
+        config: &Config,
+        out: &mut Vec<ViewEvent>,
+    ) -> bool {
+        let mode = self.terminal.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift {
+            if let (Some(geom), Some(code)) = (self.geometry, mouse::button_code(button)) {
+                let (col, row, _) = geom.cell_at(pos);
+                self.terminal.write(mouse::report(code, false, col, row, modifiers, mode));
+            }
+            self.selecting = false;
+            return false;
+        }
+        if button == MouseButton::Left && self.armed {
+            self.armed = false;
+            if let Some(hover) = self.hover.clone() {
+                self.open_target(hover.target, out);
+                return false;
+            }
+        }
+        if button == MouseButton::Left && self.selecting {
+            self.selecting = false;
+            if let Some(text) = self.terminal.selection_text() {
+                out.push(ViewEvent::CopyPrimary(text.clone()));
+                if config.copy_on_select {
+                    out.push(ViewEvent::CopyClipboard(text));
+                }
+            }
+        }
+        false
+    }
+
+    pub fn mouse_leave(&mut self) -> bool {
+        self.mouse = None;
+        self.hovered_mark.take().is_some() || self.hover.take().is_some()
+    }
+
+    pub fn scroll_wheel(
+        &mut self,
+        dy: f32,
+        lines: bool,
+        pos: Point<Pixels>,
+        modifiers: Modifiers,
+        config: &Config,
+    ) -> bool {
+        let Some(geom) = self.geometry else { return false };
+        let step_lines = if lines { dy } else { dy / geom.cell.height.0.max(1.0) };
+        self.scroll_rest += step_lines * config.mouse.scroll_multiplier;
+        let whole = self.scroll_rest.trunc() as i32;
+        if whole == 0 {
+            return false;
+        }
+        self.scroll_rest -= whole as f32;
+
+        let mode = self.terminal.mode();
+        let (col, row, _) = geom.cell_at(pos);
+        if mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift {
+            let btn = if whole < 0 { mouse::WHEEL_UP } else { mouse::WHEEL_DOWN };
+            for _ in 0..whole.unsigned_abs() {
+                self.terminal.write(mouse::report(btn, true, col, row, modifiers, mode));
+            }
+            return false;
+        }
+        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            let key = if whole < 0 {
+                if mode.contains(TermMode::APP_CURSOR) { "\x1bOA" } else { "\x1b[A" }
+            } else if mode.contains(TermMode::APP_CURSOR) {
+                "\x1bOB"
+            } else {
+                "\x1b[B"
+            };
+            let mut bytes = Vec::new();
+            for _ in 0..whole.unsigned_abs() {
+                bytes.extend_from_slice(key.as_bytes());
+            }
+            self.terminal.write(bytes);
+            return false;
+        }
+        // Negative Wayland vertical axis = scroll up into history (+display_offset).
+        self.terminal.scroll(Scroll::Delta(-whole));
+        true
+    }
+
+    pub fn pointer_style(&self) -> CursorStyle {
+        let link_active = self
+            .hover
+            .as_ref()
+            .is_some_and(|h| self.modifiers.control || matches!(h.target, Target::Prompt(_) | Target::Copy(_)));
+        if self.hovered_mark.is_some() || link_active {
+            CursorStyle::PointingHand
+        } else if self.terminal.mode().intersects(TermMode::MOUSE_MODE) && !self.modifiers.shift {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::IBeam
+        }
+    }
+
+    /// Tooltip lines for a hovered OSC 133 command gutter mark or link.
+    pub fn tooltip(&self, pulse_monitor: &pulse::Monitor) -> Option<Vec<String>> {
+        if let Some(id) = self.hovered_mark {
+            let log = self.terminal.commands.lock().unwrap();
+            let cmd = log.get(id)?;
+            let mut lines = Vec::new();
+            if let Some(desc) = cmd.describe() {
+                lines.push(desc);
+            }
+            if let Some(peak) = cmd.peak() {
+                lines.push(format!("peak memory {}", pulse::bytes(peak)));
+            }
+            if matches!(cmd.status(), commands::Status::Running)
+                && let Some(u) = pulse_monitor.of(self.terminal.shell_pid())
+            {
+                lines.push(u.describe());
+            }
+            lines.push("click copies output".into());
+            return Some(lines);
+        }
+        if let Some(ref hover) = self.hover {
+            match &hover.target {
+                Target::Prompt(cmd) => return Some(vec![cmd.clone(), "click puts at prompt".into()]),
+                Target::Copy(p) => return Some(vec![p.display().to_string(), "click copies file".into()]),
+                Target::Url(u) if self.modifiers.control => return Some(vec![u.clone()]),
+                Target::Place { path, line, column: Some(c) } if self.modifiers.control => {
+                    return Some(vec![format!("{}:{line}:{c}", path.display())]);
+                },
+                Target::Place { path, line, column: None } if self.modifiers.control => {
+                    return Some(vec![format!("{}:{line}", path.display())]);
+                },
+                Target::File(path) if self.modifiers.control => return Some(vec![path.display().to_string()]),
+                _ => {},
+            }
+        }
+        None
+    }
+
+    /// Ensures the terminal grid matches `bounds_logical`, then packs dirty rows and builds draw commands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        &mut self,
+        bounds_logical: Bounds<Pixels>,
+        scale: f32,
+        focused: bool,
+        inactive_dim: f32,
+        win_clip: bool,
+        now: Instant,
+        config: &Config,
+        fonts: &mut FontSystem,
+        renderer: &mut Renderer,
+        quads: &mut Vec<GpuQuad>,
+    ) -> Result<PaneBuildOut, String> {
+        let metrics = fonts.metrics_for(config, self.zoom, scale);
+        let desired = metrics.grid_for_area(bounds_logical.size.width.0, bounds_logical.size.height.0, config);
+        if desired != self.terminal.size {
+            self.terminal.resize(desired);
+        }
+        let link_segs: &[(usize, usize, usize)] = match self.hover.as_ref() {
+            Some(h) if self.modifiers.control || matches!(h.target, Target::Prompt(_) | Target::Copy(_)) => &h.segments,
+            _ => &[],
+        };
+        let (s_matches, s_cur, s_gen) = match self.search.as_ref() {
+            Some(s) => (s.matches.as_slice(), s.current, s.generation),
+            None => (&[][..], None, 0),
+        };
+        let params = DrawParams {
+            pane_id: self.id,
+            bounds_logical,
+            scale,
+            zoom: self.zoom,
+            focused,
+            cursor_on: self.blink_on,
+            blink_at: self.blink_at,
+            inactive_dim,
+            hovered_link: link_segs,
+            hovered_mark: self.hovered_mark,
+            composing: self.composing.as_deref(),
+            search_matches: s_matches,
+            search_current: s_cur,
+            search_gen: s_gen,
+            now,
+            win_clip,
+        };
+        let out =
+            build_pane(&self.terminal, &mut self.cache, &mut self.motion, config, fonts, renderer, &params, quads)?;
+        self.geometry = Some(out.geometry);
+        Ok(out)
+    }
+
+    fn search_key_down(&mut self, stroke: &Keystroke, text: Option<&str>) -> bool {
+        match stroke.key.as_str() {
+            "escape" => {
+                self.search = None;
+                return true;
+            },
+            "enter" => {
+                self.step_search(!stroke.modifiers.shift);
+                return true;
+            },
+            "backspace" => {
+                if let Some(ref mut s) = self.search {
+                    s.query.pop();
+                }
+                self.refresh_search();
+                return true;
+            },
+            "u" if stroke.modifiers.control => {
+                if let Some(ref mut s) = self.search {
+                    s.query.clear();
+                }
+                self.refresh_search();
+                return true;
+            },
+            "f" if stroke.modifiers.control && stroke.modifiers.shift => {
+                self.search = None;
+                return true;
+            },
+            _ => {
+                if !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform {
+                    let add = if stroke.key == "space" { Some(" ") } else { text };
+                    if let Some(t) = add
+                        && !t.is_empty()
+                    {
+                        if let Some(ref mut s) = self.search {
+                            s.query.push_str(t);
+                        }
+                        self.refresh_search();
+                        return true;
+                    }
+                }
+            },
+        }
+        false
+    }
+
+    fn refresh_search(&mut self) {
+        let Some(query) = self.search.as_ref().map(|s| s.query.clone()) else { return };
+        let matches = {
+            let term = self.terminal.term.lock();
+            find(&term, &query)
+        };
+        self.search_gen_seq += 1;
+        let current = (!matches.is_empty()).then_some(matches.len() - 1);
+        if let Some(ref mut s) = self.search {
+            s.matches = matches;
+            s.current = current;
+            s.generation = self.search_gen_seq;
+        }
+        self.scroll_to_current_match();
+    }
+
+    pub fn step_search(&mut self, forward: bool) {
+        let Some(ref mut s) = self.search else { return };
+        if s.matches.is_empty() {
+            s.current = None;
+            return;
+        }
+        let n = s.matches.len();
+        s.current = Some(match s.current {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None => n - 1,
+        });
+        self.search_gen_seq += 1;
+        s.generation = self.search_gen_seq;
+        self.scroll_to_current_match();
+    }
+
+    fn scroll_to_current_match(&self) {
+        let Some(m) = self.search.as_ref().and_then(|s| s.matches.get(s.current?).cloned()) else { return };
+        let mut term = self.terminal.term.lock();
+        let line = m.start().line.0;
+        let offset = term.grid().display_offset() as i32;
+        let rows = term.screen_lines() as i32;
+        let top = -offset;
+        if line < top || line >= top + rows {
+            let target = (-(line - rows / 2)).max(0) as usize;
+            term.grid_mut().set_display_offset(target);
+            self.terminal.bump_generation();
+        }
+    }
+
+    fn jump_command(&self, up: bool) -> bool {
+        let mut term = self.terminal.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        let anchor = Line(-offset);
+        let place =
+            if up { commands::above(&term, anchor, |_| true) } else { commands::below(&term, anchor, |_| true) };
+        let Some(place) = place else { return false };
+        let target = (-place.first.0).max(0) as usize;
+        term.grid_mut().set_display_offset(target);
+        self.terminal.bump_generation();
+        true
+    }
+
+    fn copy_last_output(&self, out: &mut Vec<ViewEvent>) {
+        let text = {
+            let term = self.terminal.term.lock();
+            let cur = term.cursor.point.line;
+            commands::above(&term, cur + 1, |id| {
+                self.terminal.commands.lock().unwrap().get(id).is_some_and(|c| c.status() != commands::Status::Typed)
+            })
+            .and_then(|p| commands::output(&term, p).map(|lines| commands::text(&term, lines)))
+        };
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            out.push(ViewEvent::CopyClipboard(text));
+            out.push(ViewEvent::Notice("Copied command output".into()));
+        }
+    }
+
+    fn copy_command_output(&self, id: u32, out: &mut Vec<ViewEvent>) {
+        let text = {
+            let term = self.terminal.term.lock();
+            let top = term.topmost_line();
+            let mut found = None;
+            let mut l = term.bottommost_line();
+            while l >= top {
+                if commands::owner(&term, l) == Some(id) {
+                    found = commands::place_at(&term, l);
+                    break;
+                }
+                l -= 1;
+            }
+            found.and_then(|p| commands::output(&term, p).map(|lines| commands::text(&term, lines)))
+        };
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            out.push(ViewEvent::CopyClipboard(text));
+            out.push(ViewEvent::Notice("Copied command output".into()));
+        }
+    }
+
+    fn update_hover(&mut self) -> bool {
+        if !self.modifiers.control {
+            return self.hover.take().is_some();
+        }
+        let Some(pos) = self.mouse else { return self.hover.take().is_some() };
+        let Some(geom) = self.geometry else { return self.hover.take().is_some() };
+        if !geom.bounds.contains(pos) {
+            return self.hover.take().is_some();
+        }
+        let (col, row, _) = geom.cell_at(pos);
+        let next = self.detect_hover(col, row);
+        if next != self.hover {
+            self.hover = next;
             true
         } else {
             false
         }
     }
 
-    fn mode(&self, cx: &App) -> TermMode {
-        self.terminal.read(cx).mode()
-    }
-
-    fn report_focus(&self, focused: bool, cx: &App) {
-        if self.mode(cx).contains(TermMode::FOCUS_IN_OUT) {
-            self.terminal.read(cx).write(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
-        }
-    }
-
-    /// Sends what was typed, and shows the prompt it went to.
-    /// Avoids scheduling a redundant pre-echo frame when nothing changed visually yet.
-    pub fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        crate::lag::sent(bytes.len());
-        let terminal = self.terminal.read(cx);
-        let changed = terminal.prepare_input();
-        terminal.write(bytes);
-        let woke_cursor = self.touch();
-        if changed {
-            self.dirty_grid(cx);
-        }
-        if changed || woke_cursor {
-            cx.notify();
-        }
-    }
-
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.composing.is_some() {
-            return;
-        }
-        if self.search.is_some() {
-            if self.search_key(&event.keystroke, cx) {
-                cx.stop_propagation();
-            }
-            return;
-        }
-        // any other key: what comes next is typed anew, and its Enter is the user's
-        if event.keystroke.key != "enter" {
-            self.slash_at = None;
-        }
-        // `/settings` and Enter at a prompt is lumen's: the shell never sees the line,
-        // which is taken back as Ctrl+U takes it in fish, bash and zsh.
-        if event.keystroke.key == "enter"
-            && event.keystroke.modifiers == Modifiers::default()
-            && let Some(slash) = self.terminal.read(cx).typing().as_deref().and_then(slash::parse)
-        {
-            // a second Enter before the shell has cleared the line: the word was taken
-            if !self.slash_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
-                self.slash_at = Some(Instant::now());
-                self.send(b"\x15".to_vec(), cx);
-                cx.emit(ViewEvent::Slash(slash));
-            }
-            cx.stop_propagation();
-            return;
-        }
-        // The press is the program's from here on, as bytes now or as text through
-        // the input method in a moment: so is the release.
-        if !self.keys_down.contains(&event.keystroke.key) {
-            self.keys_down.push(event.keystroke.key.clone());
-        }
-        let press = if event.is_held { Press::Repeat } else { Press::Down };
-        crate::lag::key(&event.keystroke, event.is_held);
-        if let Some(bytes) = keys::encode(&event.keystroke, self.mode(cx), press) {
-            self.send(bytes, cx);
-            cx.stop_propagation();
-        }
-    }
-
-    /// A key let go: only a program that asked to hear of it is told, and
-    /// only of a key whose press it got (not one that was a shortcut of
-    /// lumen's, or went to the search).
-    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(at) = self.keys_down.iter().position(|key| *key == event.keystroke.key) else {
-            return;
-        };
-        self.keys_down.swap_remove(at);
-        if self.composing.is_some() || self.search.is_some() {
-            return;
-        }
-        let mode = self.mode(cx);
-        if mode.contains(TermMode::REPORT_EVENT_TYPES)
-            && let Some(bytes) = keys::encode(&event.keystroke, mode, Press::Up)
-        {
-            self.terminal.read(cx).write(bytes);
-        }
-    }
-
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.terminal.read(cx).selection_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
-        if let Some(search) = &mut self.search {
-            search.query.push_str(text.lines().next().unwrap_or_default());
-            self.search_changed(cx);
-        } else {
-            self.paste_text(&text, cx);
-        }
-    }
-
-    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let bytes = if self.mode(cx).contains(TermMode::BRACKETED_PASTE) {
-            // the end marker inside the text would end the paste early and run the rest
-            let text = text.replace('\x1b', "");
-            format!("\x1b[200~{text}\x1b[201~").into_bytes()
-        } else {
-            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-        };
-        self.send(bytes, cx);
-    }
-
-    /// Files dropped on the pane are typed as their paths.
-    fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let words: Vec<String> = paths.iter().map(|path| links::shell_quote(path)).collect();
-        if !words.is_empty() {
-            window.focus(&self.focus, cx);
-            self.paste_text(&(words.join(" ") + " "), cx);
-        }
-    }
-
-    fn scroll_by(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
-        self.terminal.read(cx).scroll(scroll);
-        self.dirty_grid(cx);
-        self.update_hover(cx);
-        cx.notify();
-    }
-
-    fn zoom(&mut self, factor: Option<f32>, cx: &mut Context<Self>) {
-        self.zoom = match factor {
-            Some(f) => (self.zoom * f).clamp(0.4, 4.),
-            None => 1.,
-        };
-        self.dirty_grid(cx);
-        cx.notify();
-    }
-
-    /// The link under the mouse, if there is one lumen can follow.
-    fn link_under_mouse(&self, cx: &App) -> Option<Hover> {
-        let (position, geometry) = (self.mouse?, self.geometry.get()?);
-        let grid = Bounds::new(
-            geometry.origin,
-            gpui::size(geometry.cell.width * geometry.cols as f32, geometry.cell.height * geometry.rows as f32),
-        );
-        if !grid.contains(&position) {
-            return None;
-        }
-        let (col, row, _) = geometry.cell_at(position);
-        let terminal = self.terminal.read(cx);
-        let term = terminal.term.lock();
-        let (cols, rows) = (term.columns(), term.screen_lines());
-        if col >= cols || row >= rows {
-            return None;
-        }
-        let offset = term.grid().display_offset() as i32;
-        let link_at = |row: usize, col: usize| term.grid()[Line(row as i32 - offset)][Column(col)].hyperlink();
-        // a link the program marked, or else what its plain text names
-        let Some((target, link)) = link_at(row, col).and_then(|link| Some((links::target(link.uri())?, link))) else {
-            // What plain text names is looked for only while Ctrl is held, which is when a
-            // click would follow it: a file is looked up on disk. That is done without
-            // the terminal's lock, which the program's output waits for.
-            let seen =
-                if self.modifiers.control { Seen::at(&term, terminal, Line(row as i32 - offset), col) } else { None };
-            drop(term);
-            return self.text_link(seen?, terminal, row);
-        };
-        // the cells around `col` that carry the same link
-        let stretch = |row: usize, col: usize| {
-            let (mut start, mut end) = (col, col + 1);
-            while start > 0 && link_at(row, start - 1).as_ref() == Some(&link) {
-                start -= 1;
-            }
-            while end < cols && link_at(row, end).as_ref() == Some(&link) {
-                end += 1;
-            }
-            (start, end)
-        };
-        let (start, end) = stretch(row, col);
-        let mut segments = vec![(row, start, end - start)];
-        // a link that wraps goes on in the rows above and below
-        let (mut above, mut first) = (row, start);
-        while above > 0 && first == 0 && link_at(above - 1, cols - 1).as_ref() == Some(&link) {
-            above -= 1;
-            let (start, end) = stretch(above, cols - 1);
-            segments.push((above, start, end - start));
-            first = start;
-        }
-        let (mut below, mut last) = (row, end);
-        while below + 1 < rows && last == cols && link_at(below + 1, 0).as_ref() == Some(&link) {
-            below += 1;
-            let (start, end) = stretch(below, 0);
-            segments.push((below, start, end - start));
-            last = end;
-        }
-        // A click copies what the text names. A link that says one thing and leads to
-        // another file is not taken at its word: it is a link like any other.
-        segments.sort();
-        let mut text = String::new();
-        for &(row, start, len) in &segments {
-            for cell in &term.grid()[Line(row as i32 - offset)][Column(start)..Column(start + len)] {
-                // the second half of a wide character is not a character of its own
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                text.push(cell.c);
-                text.extend(cell.zerowidth().into_iter().flatten());
-            }
-        }
-        let target = match target {
-            Target::Copy(path) if !names(&text, &path) => Target::File(path),
-            target => target,
-        };
-        // A command for the prompt is typed by a plain click. So its link is one only on
-        // its text: a program can't lay it over the empty parts of the screen, where a
-        // click means something else.
-        if matches!(target, Target::Prompt(_)) {
-            let colors = &cx.global::<Config>().colors;
-            let cells = &term.grid()[Line(row as i32 - offset)];
-            let shows = |col: usize| {
-                // the second half of a wide character shows what the first half does
-                let second = cells[Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER) && col > 0;
-                let cell = &cells[Column(if second { col - 1 } else { col })];
-                // in the colors it is drawn in, whichever way they were written
-                let seen = || {
-                    let (fg, bg) = palette::drawn(cell.fg, cell.bg, cell.flags, colors);
-                    let (fg, bg) = (palette::rgb(fg, term.colors(), colors), palette::rgb(bg, term.colors(), colors));
-                    palette::apart(fg, bg, cell.flags.contains(Flags::DIM))
-                };
-                cell.hyperlink().as_ref() == Some(&link)
-                    && !cell.flags.contains(Flags::HIDDEN)
-                    && !links::blank(cell.c)
-                    && seen()
-            };
-            // one space between two characters of it is part of it
-            let space = cells[Column(col)].c == ' ' && cells[Column(col)].hyperlink().as_ref() == Some(&link);
-            let between = space && col > 0 && col + 1 < cols && shows(col - 1) && shows(col + 1);
-            if !shows(col) && !between {
-                return None;
-            }
-        }
-        Some(Hover { target, segments })
-    }
-
-    /// What the plain text of a line names where the mouse is: a web address,
-    /// or a file that is there.
-    fn text_link(&self, seen: Seen, terminal: &Terminal, row: usize) -> Option<Hover> {
-        let text: Vec<char> = seen.cells.iter().map(|&(_, c, _)| c).collect();
-        let folder = seen.folder;
-        let (target, part) = links::in_text(&text, seen.at, |name| {
-            // a path is meant from where the command that printed it was run, or else from where the shell is now
-            let folder = folder.or_else(|| terminal.cwd());
-            self.find_file(name, folder.as_deref())
-        })?;
-        let (first, (last, _, wide)) = (seen.cells[part.start].0, seen.cells[part.end - 1]);
-        Some(Hover { target, segments: vec![(row, first, last + 1 + wide as usize - first)] })
-    }
-
-    /// Where a path as a program printed it leads. The answer is kept for a
-    /// moment: the question comes with every move of the mouse over the same
-    /// word, and each time it is the disk that is asked.
-    fn find_file(&self, name: &str, folder: Option<&std::path::Path>) -> Option<PathBuf> {
-        const FRESH: Duration = Duration::from_millis(1500);
-        let mut found = self.found.borrow_mut();
-        if let Some(found) = found.as_ref()
-            && found.name == name
-            && found.folder.as_deref() == folder
-            && found.at.elapsed() < FRESH
-        {
-            return found.path.clone();
-        }
-        let path = links::find_file(name, folder);
-        *found = Some(Found {
-            name: name.to_string(),
-            folder: folder.map(PathBuf::from),
-            path: path.clone(),
-            at: Instant::now(),
-        });
-        path
-    }
-
-    fn update_hover(&mut self, cx: &mut Context<Self>) {
-        let hover = self.link_under_mouse(cx);
-        if hover != self.hover {
-            self.hover = hover;
-            cx.notify();
-        }
-    }
-
-    /// The hovered link, if a click would follow it now: a file from a
-    /// listing always, a command for the prompt in the pane that is worked
-    /// in (`focused`), anything else with Ctrl held. Shift leaves the text to
-    /// be selected, and a program that uses the mouse gets the click.
-    fn live_link(&self, focused: bool, cx: &App) -> Option<&Hover> {
-        let hover = self.hover.as_ref()?;
-        let wanted = match hover.target {
-            Target::Copy(_) => true,
-            Target::Prompt(_) => focused,
-            _ => self.modifiers.control,
-        };
-        let free = !self.modifiers.shift && !self.selecting && !self.mode(cx).intersects(TermMode::MOUSE_MODE);
-        (wanted && free).then_some(hover)
-    }
-
-    /// A click on the hovered link: a listed file is copied, or opened with
-    /// Ctrl held; a command is put at the prompt; everything else is opened.
-    fn follow(&mut self, click: &ClickEvent, cx: &mut Context<Self>) {
-        let armed = std::mem::take(&mut self.armed);
-        let Some(hover) = self.hover.clone() else {
-            return;
-        };
-        match (&hover.target, click.modifiers().control) {
-            (Target::Copy(path), false) => self.copy_file(path, cx),
-            (Target::Copy(path) | Target::File(path), _) => cx.open_with_system(path),
-            (Target::Place { path, line, column }, _) => {
-                cx.emit(ViewEvent::Edit { path: path.clone(), line: *line, column: *column })
-            },
-            (Target::Prompt(text), _) => {
-                // Typed once, however often the mouse is clicked. Not by the click that
-                // brought the pane or the window to the front, and only if the link is
-                // still what the mouse is on: the screen may have moved under it.
-                let still = || self.link_under_mouse(cx).is_some_and(|now| now.target == hover.target);
-                if armed && click.click_count() <= 1 && still() {
-                    self.put_at_prompt(text, cx);
-                }
-            },
-            (Target::Url(url), _) => cx.open_url(url),
-        }
-    }
-
-    /// Puts a command at the shell's prompt, as a link asked for. It is not
-    /// run: Enter is the user's. Where lumen knows that no prompt is waiting
-    /// (a full-screen program has the screen, or the shell says a command
-    /// runs), nothing is typed: the text would go to that program.
-    fn put_at_prompt(&mut self, text: &str, cx: &mut Context<Self>) {
-        let terminal = self.terminal.read(cx);
-        let full_screen = terminal.mode().contains(TermMode::ALT_SCREEN);
-        let running = terminal.commands.lock().unwrap().running().is_some();
-        if full_screen || running {
-            cx.emit(ViewEvent::Notice(format!("A program runs here, so this was not typed: {text}")));
-            return;
-        }
-        self.paste_text(text, cx);
-    }
-
-    /// Puts a file on the clipboard, and says so.
-    fn copy_file(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
-        let name = path.file_name().map_or_else(|| "/".into(), |n| n.to_string_lossy().into_owned());
-        // a file from somewhere else than where the shell is, is named with its folder
-        let here = self.terminal.read(cx).cwd();
-        let folder =
-            path.parent().filter(|folder| here.as_deref() != Some(*folder)).map(|folder| {
-                match dirs::home_dir().and_then(|home| folder.strip_prefix(home).ok().map(|rest| rest.to_path_buf())) {
-                    Some(rest) => format!(" from ~/{}", rest.display()),
-                    None => format!(" from {}", folder.display()),
-                }
-            });
-        let notice = if !path.exists() {
-            format!("{name} is gone")
-        } else {
-            match links::copy_files(std::slice::from_ref(path), cx.graphical_environment()) {
-                Ok(()) => format!("Copied {name}{}", folder.unwrap_or_default()),
-                Err(e) => e,
-            }
-        };
-        cx.emit(ViewEvent::Notice(notice));
-    }
-
-    /// The command whose mark is at this position.
-    fn mark_at(&self, position: Point<Pixels>) -> Option<MarkSpot> {
-        self.marks.borrow().iter().find(|spot| spot.bounds.contains(&position)).copied()
-    }
-
-    /// Scrolls to the command before or after the one the view starts with:
-    /// its prompt becomes the first line.
-    fn jump(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let terminal = self.terminal.read(cx);
-        {
-            let mut term = terminal.term.lock();
-            let log = terminal.commands.lock().unwrap();
-            let sent_off = |id: u32| log.get(id).is_some_and(|command| command.started.is_some());
+    fn detect_hover(&mut self, col: usize, row: usize) -> Option<Hover> {
+        let (osc8, cells, at, folder) = {
+            let term = self.terminal.term.lock();
             let offset = term.grid().display_offset() as i32;
-            let top = Line(-offset);
-            let target = if forward {
-                let from = commands::place_at(&*term, top).map_or(top, |place| place.last);
-                commands::below(&*term, from, sent_off)
+            let line = Line(row as i32 - offset);
+            let grid_row = term.grid().get_row(line)?;
+            if let Some(hid) = grid_row.hyperlink_id(col)
+                && let Some(link) = term.hyperlink(hid)
+            {
+                let mut c0 = col;
+                while c0 > 0 && grid_row.hyperlink_id(c0 - 1) == Some(hid) {
+                    c0 -= 1;
+                }
+                let mut c1 = col + 1;
+                while c1 < grid_row.len() && grid_row.hyperlink_id(c1) == Some(hid) {
+                    c1 += 1;
+                }
+                (Some((link.uri.clone(), c0, c1 - c0)), Vec::new(), 0, None)
             } else {
-                commands::above(&*term, top, sent_off)
-            };
-            let wanted = match target {
-                // a command that is on the screen as it stands needs no scrolling back
-                Some(place) => (-place.first.0).max(0),
-                None if forward => 0,
-                None => return,
-            };
-            term.scroll_display(Scroll::Delta(wanted - offset));
-        }
-        terminal.bump_generation();
-        self.dirty_grid(cx);
-        self.update_hover(cx);
-        cx.notify();
-    }
-
-    /// Copies what a command printed, and selects it: that shows what was copied.
-    fn copy_output_of(
-        &mut self,
-        find: impl FnOnce(&Term<Listener>, &commands::Log) -> Option<commands::Place>,
-        cx: &mut Context<Self>,
-    ) {
-        let terminal = self.terminal.read(cx);
-        let found = {
-            let mut term = terminal.term.lock();
-            let log = terminal.commands.lock().unwrap();
-            find(&term, &log).map(|place| {
-                let name = log.get(place.id).and_then(|command| command.name());
-                let copied = commands::output(&*term, place).map(|lines| {
-                    let mut selection =
-                        Selection::new(SelectionType::Lines, GridPoint::new(lines.0, Column(0)), Side::Left);
-                    selection.update(GridPoint::new(lines.1, term.last_column()), Side::Right);
-                    term.selection = Some(selection);
-                    (commands::text(&*term, lines), (lines.1.0 - lines.0.0) as usize + 1)
-                });
-                (name, copied)
-            })
-        };
-        let notice = match found {
-            None => "No command here: the shell has to mark its commands for this".to_string(),
-            Some((name, None)) => match name {
-                Some(name) => format!("{name} printed nothing"),
-                None => "That command printed nothing".to_string(),
-            },
-            Some((name, Some((text, lines)))) => {
-                cx.write_to_primary(ClipboardItem::new_string(text.clone()));
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                let lines = if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") };
-                match name {
-                    Some(name) => format!("Copied the output of {name}: {lines}"),
-                    None => format!("Copied {lines} of output"),
-                }
-            },
-        };
-        cx.emit(ViewEvent::Notice(notice));
-        cx.notify();
-    }
-
-    /// The output of the command the view starts with, when it is scrolled
-    /// back; of the last command otherwise.
-    fn copy_output(&mut self, _: &CopyOutput, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy_output_of(
-            |term, log| {
-                let sent_off = |id: u32| log.get(id).is_some_and(|command| command.started.is_some());
-                let offset = term.grid().display_offset() as i32;
-                if offset == 0 {
-                    return commands::above(term, term.bottommost_line() + 1, sent_off);
-                }
-                let top = Line(-offset);
-                commands::place_at(term, top)
-                    .filter(|place| sent_off(place.id))
-                    .or_else(|| commands::above(term, top, sent_off))
-            },
-            cx,
-        );
-    }
-
-    /// What is said about a command while the mouse is on its mark.
-    fn render_mark(&self, spot: MarkSpot, geometry: Geometry, cx: &App) -> Option<impl IntoElement + use<>> {
-        let config = cx.global::<Config>();
-        let terminal = self.terminal.read(cx);
-        let (mut about, running) = {
-            let log = terminal.commands.lock().unwrap();
-            let command = log.get(spot.id)?;
-            let mut about = command.describe()?;
-            if let Some(peak) = command.peak() {
-                about += &format!(" · up to {}", pulse::bytes(peak));
-            }
-            (about, command.status() == commands::Status::Running)
-        };
-        // what it costs right now, where pulse tells
-        let now = cx.try_global::<Pulse>().and_then(|pulse| pulse.0.read(cx).of(terminal.shell_pid()));
-        if let Some(now) = now.filter(|_| running) {
-            about += &format!(" · {}", now.work());
-        }
-        const HEIGHT: f32 = 26.;
-        // above the command's lines, or below them where there is no room above
-        let above = spot.bounds.top() - geometry.bounds.origin.y - px(HEIGHT + 4.);
-        let top = if above >= px(0.) { above } else { spot.bounds.bottom() - geometry.bounds.origin.y + px(4.) };
-        Some(
-            chip(config)
-                .left(geometry.origin.x - geometry.bounds.origin.x)
-                .top(top)
-                .h(px(HEIGHT))
-                .child(SharedString::from(about))
-                .child(div().text_color(config.ui().text.opacity(0.45)).child("click copies the output")),
-        )
-    }
-
-    /// What a click on a link for the prompt would type: the link's text
-    /// need not say it. All of it is shown, in as many lines as it takes.
-    /// None where the pane has no room for all of it: such a link is not
-    /// followed, because what it would type can't be read first.
-    fn render_prompt_hint(
-        &self,
-        hover: &Hover,
-        geometry: Geometry,
-        window: &Window,
-        cx: &App,
-    ) -> Option<impl IntoElement + use<>> {
-        let Target::Prompt(text) = &hover.target else {
-            return None;
-        };
-        let &(row, col, len) = hover.segments.first()?;
-        const NOTE: &str = "click puts it at the prompt";
-        const EDGE: Pixels = px(8.);
-        // what the chip has around its text: 10 pixels to either side, and its border
-        const AROUND: Pixels = px(22.);
-        let config = cx.global::<Config>();
-        // the size of lumen's own words, and a line of them
-        let (size, line_height) = (px(config.font.ui_size), px(config.font.ui_size * 1.44));
-        let text_system = window.text_system();
-        let family = crate::fonts::grid(&config.font.family, text_system);
-        // the widths are measured, not guessed: a font may draw a character wider than a cell
-        let width_of = |text: &str, family: &SharedString| {
-            let run = TextRun {
-                len: text.len(),
-                font: font(family.clone()),
-                color: gpui::white(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            text_system.shape_line(SharedString::from(text.to_string()), size, &[run], None).width
-        };
-        let pane = geometry.bounds.size;
-        let left = geometry.origin.x + geometry.cell.width * col as f32 - geometry.bounds.origin.x;
-        let line = geometry.origin.y + geometry.cell.height * row as f32 - geometry.bounds.origin.y;
-        let end = left + geometry.cell.width * len as f32;
-        let room = pane.width - EDGE * 2. - AROUND;
-        let (command, note) = (width_of(text, &family), width_of(NOTE, &crate::fonts::ui()));
-        let shown = |line: &str| {
-            div()
-                .flex_none()
-                .font_family(family.clone())
-                .whitespace_nowrap()
-                .child(SharedString::from(line.to_string()))
-        };
-        let note_shown = div().flex_none().whitespace_nowrap().text_color(config.ui().text.opacity(0.45)).child(NOTE);
-        let (hint, height) = if command + px(8.) + note <= room {
-            let width = command + px(8.) + note + AROUND;
-            let hint = chip(config).h(px(26.)).child(shown(text)).child(note_shown);
-            // it begins where the link does, or ends where it ends, or else lies as far left as it must
-            let hint = if left + width <= pane.width - EDGE {
-                hint.left(left)
-            } else if end - width >= EDGE {
-                hint.right(pane.width - end)
-            } else {
-                hint.left(EDGE)
-            };
-            (hint, px(26.))
-        } else {
-            // the text takes the pane's width and the lines it needs, the note stands under it
-            let font_id = text_system.resolve_font(&font(family.clone()));
-            let cell = text_system.advance(font_id, size, 'm').map(|advance| advance.width).unwrap_or(size * 0.6);
-            let cells = (room / cell).floor() as usize;
-            if cells < 8 || note > room {
-                return None;
-            }
-            let lines = in_lines(text, cells);
-            if lines.iter().any(|line| width_of(line, &family) > room) {
-                return None;
-            }
-            let height = line_height * (lines.len() + 1) as f32 + px(14.);
-            let hint = chip(config)
-                .flex_col()
-                .items_start()
-                .gap(px(0.))
-                .py(px(6.))
-                .left(EDGE)
-                .w(pane.width - EDGE * 2.)
-                .line_height(line_height)
-                .children(lines.iter().map(|line| shown(line)))
-                .child(note_shown);
-            (hint, height)
-        };
-        // above the link, or else below it
-        let (above, below) = (line - px(4.), pane.height - line - geometry.cell.height - px(4.));
-        if above >= height {
-            Some(hint.bottom(pane.height - above))
-        } else if below >= height {
-            Some(hint.top(line + geometry.cell.height + px(4.)))
-        } else {
-            None
-        }
-    }
-
-    fn toggle_search(&mut self, _: &ToggleSearch, _: &mut Window, cx: &mut Context<Self>) {
-        self.search = match self.search {
-            Some(_) => None,
-            None => Some(Search { query: String::new(), matches: Rc::new([]), current: None, history: 0 }),
-        };
-        self.dirty_grid(cx);
-        cx.notify();
-    }
-
-    /// A key while the search is open. True when the key was the search's.
-    fn search_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
-        let m = key.modifiers;
-        let Some(search) = &mut self.search else {
-            return false;
-        };
-        match key.key.as_str() {
-            "escape" => {
-                self.search = None;
-                self.dirty_grid(cx);
-                cx.notify();
-            },
-            // Enter goes back in time, as the newest match is where a search starts
-            "enter" | "up" | "down" => {
-                let older = (key.key == "enter" && !m.shift) || key.key == "up";
-                self.search_step(if older { -1 } else { 1 }, cx);
-            },
-            "backspace" => {
-                if m.control || m.alt {
-                    search.query.clear();
-                } else {
-                    search.query.pop();
-                }
-                self.search_changed(cx);
-            },
-            "space" if !m.control && !m.alt => {
-                search.query.push(' ');
-                self.search_changed(cx);
-            },
-            // text arrives through the input method; nothing else goes to the program meanwhile
-            _ => return m.control || m.alt || key.key.chars().count() > 1,
-        }
-        true
-    }
-
-    /// Looks for the query again and goes to the newest match.
-    fn search_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = &mut self.search else {
-            return;
-        };
-        let terminal = self.terminal.read(cx);
-        let term = terminal.term.lock();
-        search.matches = find(&term, &search.query).into();
-        search.current = search.matches.len().checked_sub(1);
-        search.history = term.history_size();
-        drop(term);
-        self.show_match(cx);
-    }
-
-    /// After new output: the same search, staying on the match it was on.
-    fn refresh_search_soon(&mut self, cx: &mut Context<Self>) {
-        if self.search.as_ref().is_none_or(|search| search.query.is_empty()) || self.search_refresh.is_some() {
-            return;
-        }
-        self.search_refresh = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(150)).await;
-            let _ = this.update(cx, |this, cx| {
-                this.search_refresh = None;
-                let Some(search) = &mut this.search else {
-                    return;
-                };
-                let (matches, history) = {
-                    let terminal = this.terminal.read(cx);
-                    let term = terminal.term.lock();
-                    (find(&term, &search.query), term.history_size())
-                };
-                // The match the search is on is the same text, further up by the lines
-                // printed since. Once the history is full that count is lost: then it
-                // is the match with the same number.
-                let moved = history as i32 - search.history as i32;
-                let on = search.current.and_then(|i| search.matches.get(i).cloned());
-                search.current = on
-                    .and_then(|on| {
-                        let (line, column) = (on.start().line.0 - moved, on.start().column);
-                        matches.iter().position(|m| m.start().line.0 == line && m.start().column == column)
+                let cells: Vec<(usize, char, bool)> = grid_row
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cell)| {
+                        !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
                     })
-                    .or(search.current.map(|i| i.min(matches.len().saturating_sub(1))))
-                    .filter(|_| !matches.is_empty());
-                search.history = history;
-                search.matches = matches.into();
-                this.dirty_grid(cx);
-                cx.notify();
-            });
-        }));
-    }
-
-    fn search_step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let Some(search) = &mut self.search else {
-            return;
-        };
-        let count = search.matches.len() as isize;
-        if count == 0 {
-            return;
-        }
-        let at = search.current.map_or(count - 1, |i| i as isize + by);
-        search.current = Some(at.rem_euclid(count) as usize);
-        self.show_match(cx);
-    }
-
-    /// Scrolls so that the match the search is on can be seen.
-    fn show_match(&mut self, cx: &mut Context<Self>) {
-        if let Some(search) = &self.search
-            && let Some(found) = search.current.and_then(|i| search.matches.get(i))
-        {
-            let terminal = self.terminal.read(cx);
-            terminal.term.lock().scroll_to_point(*found.start());
-            terminal.bump_generation();
-        }
-        self.dirty_grid(cx);
-        cx.notify();
-    }
-
-    pub fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
-        let Some(geometry) = self.geometry.get() else {
-            return;
-        };
-        let (col, row, right_half) = geometry.cell_at(event.position);
-        let mode = self.mode(cx);
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
-            if let Some(button) = mouse::button_code(event.button) {
-                self.reported_cell = Some((col, row));
-                self.terminal.read(cx).write(mouse::report(button, true, col, row, event.modifiers, mode));
-            }
-            return;
-        }
-        // a click on a command's mark is for the command, not for the text beside it
-        if event.button == MouseButton::Left
-            && let Some(spot) = self.mark_at(event.position)
-        {
-            self.copy_output_of(
-                |term, _| {
-                    let line = Line(spot.row as i32 - term.grid().display_offset() as i32);
-                    commands::place_at(term, line).filter(|place| place.id == spot.id)
-                },
-                cx,
-            );
-            return;
-        }
-        match event.button {
-            MouseButton::Left => {
-                let ty = match event.click_count {
-                    0 | 1 => SelectionType::Simple,
-                    2 => SelectionType::Semantic,
-                    _ => SelectionType::Lines,
+                    .map(|(c, cell)| (c, cell.ch(), cell.flags.contains(Flags::WIDE_CHAR)))
+                    .collect();
+                let at = cells.iter().rposition(|&(cc, ..)| cc <= col)?;
+                if cells[at].1.is_whitespace() {
+                    return None;
+                }
+                let log = self.terminal.commands.lock().unwrap();
+                let folder = if log.is_empty() {
+                    None
+                } else {
+                    commands::printed(&term, line).and_then(|p| log.get(p.id)?.cwd.clone())
                 };
-                let ty = if event.modifiers.control && event.click_count <= 1 { SelectionType::Block } else { ty };
-                let side = if right_half { Side::Right } else { Side::Left };
-                let terminal = self.terminal.read(cx);
-                terminal.start_selection(ty, terminal.grid_point(col, row), side);
-                self.selecting = true;
-                self.dirty_grid(cx);
-                cx.notify();
-            },
-            MouseButton::Middle => {
-                if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
-                    self.paste_text(&text, cx);
-                }
-            },
-            _ => {},
-        }
-    }
-
-    pub fn mouse_move(&mut self, event: &MouseMoveEvent, hovered: bool, _: &mut Window, cx: &mut Context<Self>) {
-        self.mouse = hovered.then_some(event.position);
-        if self.modifiers != event.modifiers {
-            // Ctrl makes a link a link: what is drawn depends on it
-            self.modifiers = event.modifiers;
-            cx.notify();
-        }
-        self.update_hover(cx);
-        let mark = if hovered && !self.selecting { self.mark_at(event.position).map(|spot| spot.id) } else { None };
-        if mark != self.hovered_mark {
-            self.hovered_mark = mark;
-            self.dirty_grid(cx);
-            cx.notify();
-        }
-        let Some(geometry) = self.geometry.get() else {
-            return;
-        };
-        let (col, row, right_half) = geometry.cell_at(event.position);
-        if self.selecting {
-            let side = if right_half { Side::Right } else { Side::Left };
-            let terminal = self.terminal.read(cx);
-            terminal.update_selection(terminal.grid_point(col, row), side);
-            self.dirty_grid(cx);
-            cx.notify();
-            return;
-        }
-        let mode = self.mode(cx);
-        let wanted = mode.contains(TermMode::MOUSE_MOTION)
-            || (mode.contains(TermMode::MOUSE_DRAG) && event.pressed_button.is_some());
-        if hovered && wanted && !event.modifiers.shift && self.reported_cell != Some((col, row)) {
-            self.reported_cell = Some((col, row));
-            let button = event.pressed_button.and_then(mouse::button_code).unwrap_or(mouse::NO_BUTTON);
-            self.terminal.read(cx).write(mouse::report(button + mouse::MOTION, true, col, row, event.modifiers, mode));
-        }
-    }
-
-    pub fn mouse_up(&mut self, event: &MouseUpEvent, hovered: bool, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting {
-            if event.button == MouseButton::Left {
-                self.selecting = false;
-                if let Some(text) = self.terminal.read(cx).selection_text() {
-                    cx.write_to_primary(ClipboardItem::new_string(text.clone()));
-                    if cx.global::<Config>().copy_on_select {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
-                } else {
-                    // a click that selected nothing takes the old selection away
-                    self.terminal.read(cx).clear_selection();
-                }
-                self.dirty_grid(cx);
-                cx.notify();
+                (None, cells, at, folder)
             }
-            return;
-        }
-        let Some(geometry) = self.geometry.get() else {
-            return;
         };
-        let mode = self.mode(cx);
-        if hovered
-            && mode.intersects(TermMode::MOUSE_MODE)
-            && !event.modifiers.shift
-            && let Some(button) = mouse::button_code(event.button)
+
+        if let Some((uri, c0, len)) = osc8 {
+            let target = links::target(&uri)?;
+            return Some(Hover { target, segments: vec![(row, c0, len)] });
+        }
+
+        let chars: Vec<char> = cells.iter().map(|&(_, c, _)| c).collect();
+        let cwd = folder.or_else(|| self.terminal.cwd());
+        let (target, range) = links::in_text(&chars, at, |name| self.resolve_path(name, cwd.as_deref()))?;
+        let start_col = cells[range.start].0;
+        let end_cell = cells[range.end.saturating_sub(1)];
+        let end_col = end_cell.0 + if end_cell.2 { 2 } else { 1 };
+        Some(Hover { target, segments: vec![(row, start_col, end_col - start_col)] })
+    }
+
+    fn resolve_path(&mut self, name: &str, folder: Option<&Path>) -> Option<PathBuf> {
+        let now = Instant::now();
+        if let Some(ref cached) = self.found
+            && cached.name == name
+            && cached.folder.as_deref() == folder
+            && now.duration_since(cached.at) < Duration::from_secs(2)
         {
-            let (col, row, _) = geometry.cell_at(event.position);
-            self.terminal.read(cx).write(mouse::report(button, false, col, row, event.modifiers, mode));
+            return cached.path.clone();
         }
+        let resolved = links::find_file(name, folder);
+        self.found = Some(Found {
+            name: name.to_string(),
+            folder: folder.map(Path::to_path_buf),
+            path: resolved.clone(),
+            at: now,
+        });
+        resolved
     }
 
-    pub fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(geometry) = self.geometry.get() else {
-            return;
-        };
-        let lines = match event.delta {
-            ScrollDelta::Pixels(delta) => delta.y / geometry.cell.height,
-            // already counted in lines per wheel step by the platform
-            ScrollDelta::Lines(delta) => delta.y,
-        };
-        self.scroll_rest += lines * cx.global::<Config>().mouse.scroll_multiplier;
-        let whole = self.scroll_rest.trunc();
-        self.scroll_rest -= whole;
-        let steps = whole as i32;
-        if steps == 0 {
-            return;
+    fn open_target(&self, target: Target, out: &mut Vec<ViewEvent>) {
+        match target {
+            Target::Url(url) => {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            },
+            Target::Place { path, line, column } => {
+                out.push(ViewEvent::Edit { path, line, column });
+            },
+            Target::File(path) => {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            },
+            Target::Copy(path) => out.push(ViewEvent::CopyFile(path)),
+            Target::Prompt(cmd) => out.push(ViewEvent::PromptInsert(cmd)),
         }
-        let mode = self.mode(cx);
-        let terminal = self.terminal.read(cx);
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
-            let (col, row, _) = geometry.cell_at(event.position);
-            let button = if steps > 0 { mouse::WHEEL_UP } else { mouse::WHEEL_DOWN };
-            for _ in 0..steps.unsigned_abs() {
-                terminal.write(mouse::report(button, true, col, row, event.modifiers, mode));
-            }
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !event.modifiers.shift {
-            // a full-screen program without mouse support (less, man) scrolls by arrow keys
-            let key: &[u8] = match (steps > 0, mode.contains(TermMode::APP_CURSOR)) {
-                (true, true) => b"\x1bOA",
-                (true, false) => b"\x1b[A",
-                (false, true) => b"\x1bOB",
-                (false, false) => b"\x1b[B",
-            };
-            terminal.write(key.repeat(steps.unsigned_abs() as usize));
-        } else {
-            terminal.scroll(Scroll::Delta(steps));
-            self.dirty_grid(cx);
-        }
-        self.update_hover(cx);
-        cx.notify();
-    }
-
-    /// The hot spots over the hovered link: what takes the click, and what a
-    /// file is dragged by.
-    fn render_link(&self, hover: &Hover, geometry: Geometry, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let name_at = hover
-            .segments
-            .iter()
-            .map(|&(row, col, len)| {
-                let origin = point(
-                    geometry.origin.x + geometry.cell.width * col as f32,
-                    geometry.origin.y + geometry.cell.height * row as f32,
-                );
-                Bounds::new(origin, gpui::size(geometry.cell.width * len as f32, geometry.cell.height))
-            })
-            .collect();
-        let file =
-            hover.target.path().map(|path| DraggedFile { path: path.to_path_buf(), from: cx.entity_id(), name_at });
-        hover
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(n, &(row, col, len))| {
-                let left = geometry.origin.x + geometry.cell.width * col as f32 - geometry.bounds.origin.x;
-                let top = geometry.origin.y + geometry.cell.height * row as f32 - geometry.bounds.origin.y;
-                let spot = div()
-                    .id(("link", n))
-                    .absolute()
-                    .left(left)
-                    .top(top)
-                    .w(geometry.cell.width * len as f32)
-                    .h(geometry.cell.height)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            // a pane or a window that only just came to the front was clicked
-                            // on to get there, whatever was under the mouse
-                            let here = this.focus.is_focused(window) && (window.is_window_active() || crate::preview());
-                            this.armed = here && this.awake.elapsed() >= AWAKE;
-                            // the click is the link's: no selection starts under it
-                            window.focus(&this.focus, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| this.follow(event, cx)));
-                match &file {
-                    Some(file) => {
-                        let name = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        spot.on_drag(file.clone(), move |_, _, _, cx| cx.new(|_| FileGhost(name.clone().into())))
-                            // out of the window, it is a file being dragged to another program
-                            .external_drag_payload(|file: &DraggedFile, _, _| {
-                                let entry = (file.path.clone(), file.path.is_dir());
-                                Some(ExternalDragPayload::Files(FileDragPaths::new([entry])))
-                            })
-                            .into_any_element()
-                    },
-                    None => spot.into_any_element(),
-                }
-            })
-            .collect()
-    }
-
-    fn render_search(&self, search: &Search, cx: &App) -> impl IntoElement + use<> {
-        let config = cx.global::<Config>();
-        let count = match (search.current, search.matches.len()) {
-            (_, 0) if search.query.is_empty() => String::new(),
-            (_, 0) => "no match".into(),
-            (Some(at), found) if found >= MAX_MATCHES => format!("{} of {found}+", at + 1),
-            (Some(at), found) => format!("{} of {found}", at + 1),
-            (None, found) => found.to_string(),
-        };
-        let text = config.ui().text;
-        let dim = text.opacity(0.45);
-        div()
-            .absolute()
-            .top(px(8.))
-            .right(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(30.))
-            .px(px(10.))
-            .rounded(px(9.))
-            .bg(config.colors.primary.background.hsla().opacity(0.95))
-            .border_1()
-            .border_color(config.accent().opacity(0.45))
-            .shadow(vec![BoxShadow {
-                color: gpui::black().opacity(0.35),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(10.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .font_family(crate::fonts::ui())
-            .text_size(px(config.font.ui_size))
-            .child(svg().path("icons/search.svg").flex_none().size(px(12.)).text_color(dim))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_w(px(110.))
-                    .max_w(px(320.))
-                    .overflow_hidden()
-                    .text_color(text.opacity(0.92))
-                    .child(SharedString::from(search.query.clone()))
-                    .child(div().flex_none().w(px(1.5)).h(px(14.)).ml(px(1.)).bg(config.accent())),
-            )
-            .child(div().flex_none().text_color(dim).child(SharedString::from(count)))
     }
 }
 
-/// Whether the text of a link is the name of the file it leads to: all of
-/// it, or its start where a listing cut a long name short.
-fn names(text: &str, path: &std::path::Path) -> bool {
-    let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
-        return false;
-    };
-    let text = text.trim();
-    match text.strip_suffix('…') {
-        Some(start) => start.chars().count() >= 3 && name.starts_with(start),
-        None => text.contains(name.as_ref()),
-    }
+/// Plain-text smart-case search across scrollback and visible lines (capped at [`MAX_MATCHES`]).
+pub fn find(term: &Term, query: &str) -> Vec<Match> {
+    term.search_plain(query, MAX_MATCHES)
 }
 
-/// Every place `query` is found in the terminal's lines, oldest first. The
-/// query is plain text; it ignores case unless it has a capital in it.
-fn find<T>(term: &Term<T>, query: &str) -> Vec<Match> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut pattern = String::with_capacity(query.len() * 2);
-    for c in query.chars() {
-        // the characters a regex takes for more than themselves, and no others:
-        // an escaped `<` would be the start of a word
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
-    let Ok(mut regex) = RegexSearch::new(&pattern) else {
-        return Vec::new();
-    };
-    let top = GridPoint::new(term.topmost_line(), Column(0));
-    let bottom = GridPoint::new(term.bottommost_line(), term.last_column());
-    // from the end, so that when there are too many the newest are the ones kept
-    let mut matches: Vec<Match> = Vec::new();
-    for found in RegexIter::new(bottom, top, Direction::Left, term, &mut regex) {
-        // going backwards, a query that overlaps itself (== in ====) is found again one cell on
-        if matches.last().is_some_and(|newer| found.end() >= newer.start()) {
-            continue;
-        }
-        matches.push(found);
-        if matches.len() == MAX_MATCHES {
-            break;
-        }
-    }
-    matches.reverse();
-    matches
-}
-
-impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let should_blink =
-            cx.global::<Config>().cursor.blink && self.focus.is_focused(window) && window.is_window_active();
-        if should_blink != self._blink.is_some() {
-            self.sync_blink(window, cx);
-        }
-        let focused = self.focus.is_focused(window) && (window.is_window_active() || crate::preview());
-        let mut link = self.live_link(focused, cx).cloned();
-        let hint = match (&link, self.geometry.get()) {
-            (Some(hover), Some(geometry)) => self.render_prompt_hint(hover, geometry, window, cx),
-            _ => None,
-        };
-        // a command that can't be shown in full where it stands is not typed by a click
-        if hint.is_none() && link.as_ref().is_some_and(|hover| matches!(hover.target, Target::Prompt(_))) {
-            link = None;
-        }
-        let spots = match (&link, self.geometry.get()) {
-            (Some(hover), Some(geometry)) => self.render_link(hover, geometry, cx),
-            _ => Vec::new(),
-        };
-        let search = self.search.as_ref().map(|search| self.render_search(search, cx));
-        let hovered_mark =
-            self.hovered_mark.and_then(|id| self.marks.borrow().iter().find(|spot| spot.id == id).copied());
-        let about = match (hovered_mark, self.geometry.get()) {
-            (Some(spot), Some(geometry)) => self.render_mark(spot, geometry, cx),
-            _ => None,
-        };
-        let mut context = KeyContext::default();
-        context.add("Terminal");
-        // the keys for commands are lumen's only where the shell marks its commands
-        if self.terminal.read(cx).has_commands() {
-            context.add("marks");
-        }
-        if self.mode(cx).contains(TermMode::ALT_SCREEN) {
-            context.add("alt_screen");
-        }
-        div()
-            .relative()
-            .size_full()
-            .track_focus(&self.focus)
-            .key_context(context)
-            .on_key_down(cx.listener(Self::key_down))
-            .on_key_up(cx.listener(Self::key_up))
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                // Ctrl makes a link of what plain text names: under a mouse that rests, too
-                this.modifiers = event.modifiers;
-                this.update_hover(cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::toggle_search))
-            .on_action(cx.listener(Self::copy_output))
-            .on_action(cx.listener(|this, _: &PreviousCommand, _, cx| this.jump(false, cx)))
-            .on_action(cx.listener(|this, _: &NextCommand, _, cx| this.jump(true, cx)))
-            .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| this.scroll_by(Scroll::PageUp, cx)))
-            .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| this.scroll_by(Scroll::PageDown, cx)))
-            .on_action(cx.listener(|this, _: &ScrollLineUp, _, cx| this.scroll_by(Scroll::Delta(1), cx)))
-            .on_action(cx.listener(|this, _: &ScrollLineDown, _, cx| this.scroll_by(Scroll::Delta(-1), cx)))
-            .on_action(cx.listener(|this, _: &ScrollTop, _, cx| this.scroll_by(Scroll::Top, cx)))
-            .on_action(cx.listener(|this, text: &SendText, _, cx| this.send(text.0.clone().into_bytes(), cx)))
-            .on_action(cx.listener(|this, _: &ScrollBottom, _, cx| this.scroll_by(Scroll::Bottom, cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Some(1.1), cx)))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(1. / 1.1), cx)))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_paths(paths.paths(), window, cx)))
-            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                // let go on the name it was picked up by, it was a click with an unsteady hand
-                let position = window.mouse_position();
-                if file.from == cx.entity_id() && file.name_at.iter().any(|at| at.contains(&position)) {
-                    if matches!(this.hover.as_ref().map(|hover| &hover.target), Some(Target::Copy(_))) {
-                        this.copy_file(&file.path, cx);
-                    }
-                } else {
-                    this.drop_paths(std::slice::from_ref(&file.path), window, cx);
-                }
-            }))
-            .child(self.grid.clone())
-            .child(TerminalElement {
-                terminal: self.terminal.clone(),
-                view: cx.entity(),
-                focus: self.focus.clone(),
-                geometry: self.geometry.clone(),
-                cache: self.grid_cache.clone(),
-                focused,
-                cursor_on: self.blink_on,
-                blink_at: self.blink_at,
-                motion: self.motion.clone(),
-                link: link.map(|hover| hover.segments).unwrap_or_default(),
-                composing: self.composing.clone(),
-            })
-            .children(spots)
-            .children(about)
-            .children(search)
-            // last, and so over all the rest: a command for the prompt is shown in full
-            .children(hint)
-    }
-}
-
-/// A command in lines of at most `cells` cells, cut as a terminal cuts text:
-/// nothing of it is left out, and nothing added. A character outside ASCII
-/// is taken for two cells wide: none is wider.
-fn in_lines(text: &str, cells: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let mut used = 0;
-    for c in text.chars() {
-        let width = if c.is_ascii() { 1 } else { 2 };
-        if used > 0 && used + width > cells {
-            lines.push(String::new());
+/// Splits a command string across rows of `width` terminal columns without breaking wide characters.
+#[allow(dead_code)]
+pub fn in_lines(command: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for ch in command.chars() {
+        let w = ch.width().unwrap_or(0);
+        if w > 0 && used + w > width && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
             used = 0;
         }
-        lines.last_mut().unwrap().push(c);
-        used += width;
+        current.push(ch);
+        used += w;
     }
+    lines.push(current);
     lines
 }
 
-/// A note that floats over the pane, about what the mouse is on.
-fn chip(config: &Config) -> gpui::Div {
-    div()
-        .absolute()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(10.))
-        .rounded(px(8.))
-        .bg(config.colors.primary.background.hsla().opacity(0.95))
-        .border_1()
-        .border_color(config.ui().text.opacity(0.14))
-        .shadow(vec![BoxShadow {
-            color: gpui::black().opacity(0.35),
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(10.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
-        .font_family(crate::fonts::ui())
-        .text_size(px(config.font.ui_size))
-        .text_color(config.ui().text.opacity(0.92))
-}
-
-/// Text input. The terminal has no text of its own to edit: what the input
-/// method commits is sent to the program (or is the search's query), and
-/// what it is still composing is shown at the cursor.
-impl EntityInputHandler for TerminalView {
-    fn text_for_range(
-        &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<String> {
-        None
+/// Whether `shown` text looks like the filename of `path` (including ellipsized `ls` names).
+#[allow(dead_code)]
+fn names(shown: &str, path: &Path) -> bool {
+    let Some(file) = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let shown = shown.trim();
+    if shown.is_empty() {
+        return false;
     }
-
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        Some(UTF16Selection { range: 0..0, reversed: false })
+    let tail = shown.rsplit('/').next().unwrap_or(shown);
+    if tail == file {
+        return true;
     }
-
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.composing.as_ref().map(|text| 0..text.encode_utf16().count())
+    if let Some(prefix) = tail.strip_suffix('…') {
+        return prefix.chars().count() >= 3 && file.starts_with(prefix);
     }
-
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.composing = None;
-        cx.notify();
-    }
-
-    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
-        let had_composing = self.composing.take().is_some();
-        if text.is_empty() {
-            if had_composing {
-                cx.notify();
-            }
-        } else if let Some(search) = &mut self.search {
-            search.query.push_str(text);
-            self.search_changed(cx);
-        } else {
-            self.send(text.as_bytes().to_vec(), cx);
-            if had_composing {
-                cx.notify();
-            }
-        }
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        _: Option<Range<usize>>,
-        new_text: &str,
-        _: Option<Range<usize>>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.composing = (!new_text.is_empty()).then(|| new_text.to_string());
-        let _ = self.touch();
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _: Range<usize>,
-        _: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        // where the input method's popup goes: at the cursor
-        let geometry = self.geometry.get()?;
-        Some(geometry.cursor.unwrap_or(Bounds::new(geometry.origin, geometry.cell)))
-    }
-
-    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        None
-    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
-    use alacritty_terminal::event::VoidListener;
-    use alacritty_terminal::term::Config as TermConfig;
-    use alacritty_terminal::vte::ansi::Processor;
-
     use super::*;
+    use crate::vt::{Callbacks, Parser, TermConfig};
+
+    struct Noop;
+    impl Callbacks for Noop {}
 
     #[test]
     fn a_command_in_lines_as_a_terminal_cuts_them() {
         assert_eq!(in_lines("cargo test", 80), ["cargo test"]);
         assert_eq!(in_lines("cargo test --workspace", 8), ["cargo te", "st --wor", "kspace"]);
-        // a wide character is not cut in two, and nothing is left out
         assert_eq!(in_lines("echo 日本語のテキスト", 9), ["echo 日本", "語のテキ", "スト"]);
         let long = "x".repeat(300);
         assert_eq!(in_lines(&long, 77).concat(), long);
         assert_eq!(in_lines(&long, 77).len(), 4);
         assert_eq!(in_lines("", 8), [""]);
     }
-    use crate::terminal::TermSize;
 
-    /// A terminal of 40 by 6 cells that this was printed to.
-    fn printed(text: &str) -> Term<VoidListener> {
-        let size = TermSize { cols: 40, rows: 6, cell_width: 8., cell_height: 16. };
-        let mut term = Term::new(TermConfig::default(), &size, VoidListener);
-        let mut parser: Processor = Processor::new();
-        parser.advance(&mut term, text.as_bytes());
+    fn printed(text: &str) -> Term {
+        let mut term = Term::new(TermConfig::default(), 6, 40);
+        let mut parser = Parser::new();
+        parser.advance(&mut term, text.as_bytes(), &mut Noop);
         term
     }
 
-    /// Where the matches start: line and column.
-    fn found(term: &Term<VoidListener>, query: &str) -> Vec<(i32, usize)> {
+    fn found(term: &Term, query: &str) -> Vec<(i32, usize)> {
         find(term, query).iter().map(|m| (m.start().line.0, m.start().column.0)).collect()
     }
 
@@ -1680,7 +1119,6 @@ mod tests {
         assert_eq!(found(&term, "->"), [(0, 2)]);
         assert_eq!(found(&term, "<tag>"), [(0, 7)]);
         assert_eq!(found(&term, "<"), [(0, 7)]);
-        // a dot is a dot, not any character
         assert_eq!(found(&term, "a.b"), [(0, 13)]);
         assert_eq!(found(&term, "(x)"), [(1, 0)]);
         assert_eq!(found(&term, "[y]"), [(1, 4)]);
@@ -1712,22 +1150,20 @@ mod tests {
         let lines: String = (0..20).map(|i| format!("line {i}\r\n")).collect();
         let term = printed(&lines);
         assert_eq!(found(&term, "line").len(), 20);
-        // 21 lines on a screen of 6: the first 15 are above it
         assert_eq!(found(&term, "line 3"), [(-12, 0)]);
     }
 
     #[test]
     fn a_link_is_copied_only_under_its_own_name() {
-        let path = std::path::Path::new("/home/u/project/report-final.pdf");
+        let path = Path::new("/home/u/project/report-final.pdf");
         assert!(names("report-final.pdf", path));
         assert!(names(" report-final.pdf ", path));
         assert!(names("project/report-final.pdf", path));
-        // a name that a listing cut short
         assert!(names("report-fi…", path));
         assert!(!names("r…", path));
         assert!(!names("click here", path));
         assert!(!names("notes.txt", path));
         assert!(!names("", path));
-        assert!(!names("anything", std::path::Path::new("/")));
+        assert!(!names("anything", Path::new("/")));
     }
 }

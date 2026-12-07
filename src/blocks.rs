@@ -5,7 +5,7 @@
 //! which shows in a QR code, a bar or a picture made of half blocks. lumen
 //! fills the parts itself, on the cell's own edges, so that they join.
 
-use gpui::{Bounds, Pixels, point, px};
+use crate::ui_types::{Bounds, Pixels, point, px};
 
 /// A part of a cell, in eighths of its width and height: left, top, right, bottom.
 pub type Part = (u8, u8, u8, u8);

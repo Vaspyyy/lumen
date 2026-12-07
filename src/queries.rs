@@ -5,6 +5,10 @@
 //!
 //! The output is only looked at here: the parser still gets all of it, and
 //! skips these as it did before.
+//!
+//! Runtime query replies are now emitted directly inside `crate::vt::Parser`;
+//! this standalone scanner is kept for unit-test coverage.
+#![allow(dead_code)]
 
 /// A question this module answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

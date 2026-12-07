@@ -1,7 +1,7 @@
 //! Mouse reports for programs that ask for the mouse (vim, htop, tmux).
 
-use alacritty_terminal::term::TermMode;
-use gpui::{Modifiers, MouseButton};
+use crate::ui_types::{Modifiers, MouseButton};
+use crate::vt::TermMode;
 
 pub const WHEEL_UP: u8 = 64;
 pub const WHEEL_DOWN: u8 = 65;

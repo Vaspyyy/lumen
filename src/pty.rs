@@ -1,944 +1,805 @@
-//! The thread between a terminal and its program.
-//!
-//! It reads what the program prints, takes the images out of it (see
-//! [`crate::graphics`]) and gives the rest to the terminal's parser, with
-//! what a shell says about its commands taken on where it stands (see
-//! [`crate::commands`]), and it writes what is typed. This is alacritty_terminal's event loop (Apache-2.0)
-//! with that one step added: its own can't be told about escape sequences
-//! the parser doesn't know.
+//! Native Linux POSIX PTY spawning, zero-hop direct input writes, and single-pass
+//! reader loop feeding `crate::vt::Parser` inline.
 
-use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::io::{self, ErrorKind, Read, Write};
-use std::num::NonZeroUsize;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
-use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::term::color::COUNT as COLOR_COUNT;
-use alacritty_terminal::tty::{self, EventedPty, EventedReadWrite};
-use alacritty_terminal::vte::ansi::{self, NamedColor, Rgb as VteRgb};
-use polling::{Event as Interest, Events, PollMode, Poller};
+use parking_lot::Mutex;
+use polling::{Event, Events, PollMode, Poller};
 
-use crate::graphics::{Filter, Graphics, Piece, Shared};
-use crate::{commands, queries};
+use crate::commands;
+use crate::graphics::{self, Graphics};
+use crate::vt::{COLOR_COUNT, Callbacks, Parser, Term, TermEvent, TermMode, VteRgb, WindowSize};
 
-const READ_BUFFER: usize = 0x10_0000;
-/// How much is parsed in one go before the window gets a turn at the grid.
-const MAX_LOCKED_READ: usize = u16::MAX as usize;
-/// What a read on a PTY fails with on Linux once the program has hung up.
-const EIO: i32 = 5;
-/// The keys alacritty_terminal registers the PTY and its child's exit under.
-const PTY_READ_WRITE: usize = 0;
-const PTY_CHILD_EVENT: usize = 1;
+const READ_BUF_BYTES: usize = 0x10000;
+/// Maximum bytes parsed while holding `term` lock before yielding to a waiting painter.
+const MAX_LOCKED_READ: usize = 0x10000;
+/// Wait bound for DEC 2026 synchronized output (`?2026h` .. `?2026l`).
+const SYNC_TIMEOUT: Duration = Duration::from_millis(16);
 
-/// Atomic view of terminal state maintained on the PTY thread so UI callers avoid locking `Term`.
+const PTY_KEY: usize = 1;
+
+/// Global wakeup `eventfd` registered with the main window event loop so PTY output,
+/// config reloads, IPC launches, and lag-driver timers wake `epoll_wait` with 0 idle polling.
+#[derive(Clone)]
+pub struct WakeSignal {
+    fd: Arc<OwnedFd>,
+    armed: Arc<AtomicBool>,
+}
+
+impl WakeSignal {
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: `eventfd` with `EFD_NONBLOCK | EFD_CLOEXEC` is standard Linux syscall.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a freshly created valid owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Ok(Self { fd: Arc::new(fd), armed: Arc::new(AtomicBool::new(false)) })
+    }
+
+    #[inline]
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    #[inline]
+    pub fn notify(&self) {
+        if !self.armed.swap(true, Ordering::AcqRel) {
+            let val: u64 = 1;
+            // SAFETY: writing 8 bytes to a valid `eventfd`.
+            unsafe {
+                let _ = libc::write(self.fd.as_raw_fd(), (&val as *const u64).cast(), 8);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn drain(&self) {
+        self.armed.store(false, Ordering::Release);
+        let mut buf: u64 = 0;
+        // SAFETY: reading 8 bytes from a valid non-blocking `eventfd`.
+        unsafe {
+            let _ = libc::read(self.fd.as_raw_fd(), (&mut buf as *mut u64).cast(), 8);
+        }
+    }
+}
+
+/// Shared lock-free terminal status read on the UI thread without locking `Term`.
 pub struct SharedState {
     pub generation: AtomicU64,
     pub mode: AtomicU32,
-    pub has_commands: AtomicBool,
     pub commands_dirty: AtomicBool,
+    pub has_commands: AtomicBool,
+    pub wakeup_pending: AtomicBool,
+    pub events: Mutex<Vec<TermEvent>>,
+    wake: WakeSignal,
 }
 
 impl SharedState {
-    pub fn new(initial_mode: u32) -> Self {
+    pub fn new(initial_mode: u32, wake: WakeSignal) -> Self {
         Self {
             generation: AtomicU64::new(1),
             mode: AtomicU32::new(initial_mode),
-            has_commands: AtomicBool::new(false),
             commands_dirty: AtomicBool::new(false),
+            has_commands: AtomicBool::new(false),
+            wakeup_pending: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+            wake,
         }
-    }
-}
-
-enum Reply {
-    Bytes(Cow<'static, [u8]>),
-    Color(usize, Arc<dyn Fn(VteRgb) -> String + Sync + Send + 'static>),
-    TextArea(Arc<dyn Fn(WindowSize) -> String + Sync + Send + 'static>),
-}
-
-/// Queue of terminal parser replies captured synchronously while the PTY thread parses output,
-/// so CPR/DA/OSC color/size queries are written back directly on the PTY thread in exact FIFO order.
-#[derive(Default)]
-pub struct PtyReplies {
-    has_pending: AtomicBool,
-    queue: Mutex<Vec<Reply>>,
-}
-
-impl PtyReplies {
-    pub fn push_pty_write(&self, text: String) {
-        // Asked what it is, the engine answers as a VT102 ("?6c"). Programs that
-        // wait for that answer (kitty's icat does, to know its other questions
-        // are through) take only a longer one: a VT220 with color.
-        let bytes: Cow<'static, [u8]> =
-            if text == "\x1b[?6c" { Cow::Borrowed(b"\x1b[?62;22c") } else { Cow::Owned(text.into_bytes()) };
-        self.queue.lock().unwrap().push(Reply::Bytes(bytes));
-        self.has_pending.store(true, Ordering::Release);
-    }
-
-    pub fn push_color(&self, index: usize, format: Arc<dyn Fn(VteRgb) -> String + Sync + Send + 'static>) {
-        self.queue.lock().unwrap().push(Reply::Color(index, format));
-        self.has_pending.store(true, Ordering::Release);
-    }
-
-    pub fn push_text_area(&self, format: Arc<dyn Fn(WindowSize) -> String + Sync + Send + 'static>) {
-        self.queue.lock().unwrap().push(Reply::TextArea(format));
-        self.has_pending.store(true, Ordering::Release);
     }
 
     #[inline]
-    fn has_pending(&self) -> bool {
-        self.has_pending.load(Ordering::Acquire)
+    pub fn signal_wakeup(&self) {
+        if !self.wakeup_pending.swap(true, Ordering::AcqRel) {
+            self.wake.notify();
+        }
     }
 
-    fn drain_into(&self, out: &mut Vec<Reply>) {
-        out.clear();
-        let mut guard = self.queue.lock().unwrap();
-        out.append(&mut *guard);
-        self.has_pending.store(false, Ordering::Release);
+    #[inline]
+    pub fn push_event(&self, event: TermEvent) {
+        self.events.lock().push(event);
+        self.wake.notify();
     }
 }
 
-pub enum Msg {
-    /// Bytes for the program.
-    Input(Cow<'static, [u8]>),
-    /// The grid's new size, and a cell's exact size in pixels.
-    Resize(WindowSize, (f32, f32)),
-    /// Updated theme palette snapshot for direct OSC 4/10/11/12 query replies.
-    Palette(Box<[VteRgb; COLOR_COUNT]>),
-    Shutdown,
+/// Program specification for spawning a child on a PTY.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shell {
+    pub program: String,
+    pub args: Vec<String>,
 }
 
-/// The way to reach a terminal's I/O thread.
-#[derive(Clone)]
-pub struct Sender {
-    tx: mpsc::Sender<Msg>,
+impl Shell {
+    pub fn new(program: String, args: Vec<String>) -> Self {
+        Self { program, args }
+    }
+}
+
+/// Owned master PTY fd + child process pid.
+pub struct PtyHandle {
+    master: Arc<OwnedFd>,
+    child_pid: u32,
+}
+
+impl PtyHandle {
+    pub fn spawn(
+        shell: Option<Shell>,
+        cwd: Option<&Path>,
+        env: &HashMap<String, String>,
+        size: WindowSize,
+    ) -> io::Result<Self> {
+        let ws = libc::winsize {
+            ws_row: size.num_lines.max(1),
+            ws_col: size.num_cols.max(1),
+            ws_xpixel: size.num_cols.saturating_mul(size.cell_width),
+            ws_ypixel: size.num_lines.saturating_mul(size.cell_height),
+        };
+        let mut master_raw: RawFd = -1;
+        let mut slave_raw: RawFd = -1;
+        // SAFETY: `openpty` writes two new fds on success and respects `ws`.
+        if unsafe { libc::openpty(&mut master_raw, &mut slave_raw, std::ptr::null_mut(), std::ptr::null_mut(), &ws) }
+            != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were returned by `openpty`.
+        let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+        set_cloexec(master.as_raw_fd())?;
+        set_cloexec(slave.as_raw_fd())?;
+        set_nonblock(master.as_raw_fd())?;
+
+        // Enable UTF-8 erase behavior in kernel line discipline (IUTF8).
+        unsafe {
+            let mut termios = std::mem::zeroed::<libc::termios>();
+            if libc::tcgetattr(master.as_raw_fd(), &mut termios) == 0 {
+                termios.c_iflag |= libc::IUTF8;
+                let _ = libc::tcsetattr(master.as_raw_fd(), libc::TCSANOW, &termios);
+            }
+        }
+
+        let (prog, argv_strings) = match shell {
+            Some(s) => {
+                let mut v = Vec::with_capacity(1 + s.args.len());
+                v.push(s.program.clone());
+                v.extend(s.args);
+                (s.program, v)
+            },
+            None => {
+                let default_shell = user_shell();
+                (default_shell.clone(), vec![default_shell])
+            },
+        };
+        let c_prog = CString::new(prog.as_str())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in program name"))?;
+        let c_argv: Vec<CString> = argv_strings
+            .iter()
+            .map(|a| CString::new(a.as_str()))
+            .collect::<Result<_, _>>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in argument"))?;
+        let mut argv_ptrs: Vec<*const libc::c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let c_cwd = cwd
+            .map(|p| CString::new(p.as_os_str().as_bytes()))
+            .transpose()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in working directory"))?;
+
+        // Build child environment by merging current process env with `env` overrides.
+        let mut merged: HashMap<String, String> = std::env::vars().collect();
+        for (k, v) in env {
+            merged.insert(k.clone(), v.clone());
+        }
+        let c_env: Vec<CString> = merged.iter().filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok()).collect();
+        let mut env_ptrs: Vec<*const libc::c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
+
+        // Pipe with CLOEXEC so the parent immediately learns if `chdir` or `execvpe` failed.
+        let mut err_pipe = [-1 as RawFd; 2];
+        // SAFETY: creating a standard CLOEXEC pipe.
+        if unsafe { libc::pipe2(err_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe2` initialized both descriptors.
+        let err_read = unsafe { OwnedFd::from_raw_fd(err_pipe[0]) };
+        let err_write = unsafe { OwnedFd::from_raw_fd(err_pipe[1]) };
+
+        // SAFETY: Only async-signal-safe syscalls execute between `fork` and `execvpe`/`_exit`.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            // Child process.
+            let write_err_and_exit = |errno: i32| -> ! {
+                let bytes = errno.to_ne_bytes();
+                unsafe {
+                    let _ = libc::write(err_write.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+                    libc::_exit(127);
+                }
+            };
+            unsafe {
+                libc::setsid();
+                if libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY as _, 0) < 0 {
+                    write_err_and_exit(errno());
+                }
+                libc::dup2(slave.as_raw_fd(), 0);
+                libc::dup2(slave.as_raw_fd(), 1);
+                libc::dup2(slave.as_raw_fd(), 2);
+                // Reset signal handlers to defaults.
+                for sig in [
+                    libc::SIGCHLD,
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGTERM,
+                    libc::SIGALRM,
+                    libc::SIGPIPE,
+                ] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                if let Some(ref dir) = c_cwd
+                    && libc::chdir(dir.as_ptr()) != 0
+                {
+                    write_err_and_exit(errno());
+                }
+                // `master`, `slave`, `err_read`, `err_write` all have O_CLOEXEC.
+                libc::execvpe(c_prog.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                write_err_and_exit(errno());
+            }
+        }
+
+        // Parent closes slave and error-pipe write end, then waits for EOF or exec errno.
+        drop(slave);
+        drop(err_write);
+        let mut buf = [0u8; 4];
+        let mut got = 0;
+        while got < 4 {
+            // SAFETY: reading from valid pipe descriptor.
+            let n = unsafe { libc::read(err_read.as_raw_fd(), buf[got..].as_mut_ptr().cast(), 4 - got) };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            got += n as usize;
+        }
+        if got == 4 {
+            let code = i32::from_ne_bytes(buf);
+            // Reap failed child so we never leave a zombie.
+            unsafe {
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+            }
+            return Err(io::Error::from_raw_os_error(code));
+        }
+
+        Ok(Self { master: Arc::new(master), child_pid: pid as u32 })
+    }
+
+    pub fn child_pid(&self) -> u32 {
+        self.child_pid
+    }
+}
+
+/// Shared non-blocking PTY writer allowing immediate zero-hop `write()` from the UI thread.
+pub struct PtyWriter {
+    master: Arc<OwnedFd>,
     poller: Arc<Poller>,
+    pending: Mutex<VecDeque<Vec<u8>>>,
+    write_armed: AtomicBool,
+    palette: Mutex<Box<[VteRgb; COLOR_COUNT]>>,
+    window_size: Mutex<WindowSize>,
+    cell_px: Mutex<(f32, f32)>,
+    shutdown: AtomicBool,
 }
 
-impl Sender {
-    pub fn send(&self, msg: Msg) {
-        if self.tx.send(msg).is_ok() {
+impl PtyWriter {
+    /// Writes bytes straight to the PTY master fd on the calling thread; queues any overflow
+    /// and arms `POLLOUT` on the reader thread only on `WouldBlock`.
+    pub fn write_now(&self, data: &[u8]) {
+        if data.is_empty() || self.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        crate::lag::sent(data.len());
+        let mut queue = self.pending.lock();
+        let mut written_total = 0usize;
+        if queue.is_empty() {
+            let mut off = 0;
+            while off < data.len() {
+                match nonblock_write(self.master.as_raw_fd(), &data[off..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        off += n;
+                        written_total += n;
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        if written_total > 0 {
+                            crate::lag::written(written_total);
+                        }
+                        return;
+                    },
+                }
+            }
+            if written_total > 0 {
+                crate::lag::written(written_total);
+            }
+            if off < data.len() {
+                queue.push_back(data[off..].to_vec());
+                self.arm_write();
+            }
+        } else {
+            queue.push_back(data.to_vec());
+            self.arm_write();
+        }
+    }
+
+    /// Writes query replies straight to the PTY master without recording a user `sent` event.
+    pub fn write_reply(&self, data: &[u8]) {
+        if data.is_empty() || self.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut queue = self.pending.lock();
+        if queue.is_empty() {
+            let mut off = 0;
+            while off < data.len() {
+                match nonblock_write(self.master.as_raw_fd(), &data[off..]) {
+                    Ok(0) => break,
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => return,
+                }
+            }
+            if off < data.len() {
+                queue.push_back(data[off..].to_vec());
+                self.arm_write();
+            }
+        } else {
+            queue.push_back(data.to_vec());
+            self.arm_write();
+        }
+    }
+
+    fn flush_pending(&self) -> bool {
+        let mut queue = self.pending.lock();
+        let mut written_total = 0usize;
+        while let Some(front) = queue.front_mut() {
+            match nonblock_write(self.master.as_raw_fd(), front) {
+                Ok(0) => break,
+                Ok(n) => {
+                    front.drain(..n);
+                    written_total += n;
+                    if front.is_empty() {
+                        queue.pop_front();
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    queue.clear();
+                    break;
+                },
+            }
+        }
+        if written_total > 0 {
+            crate::lag::written(written_total);
+        }
+        let empty = queue.is_empty();
+        if empty {
+            self.write_armed.store(false, Ordering::Release);
+        }
+        empty
+    }
+
+    fn arm_write(&self) {
+        if !self.write_armed.swap(true, Ordering::AcqRel) {
             let _ = self.poller.notify();
         }
     }
+
+    pub fn resize(&self, ws: WindowSize, cell_px: (f32, f32)) {
+        *self.window_size.lock() = ws;
+        *self.cell_px.lock() = cell_px;
+        let win = libc::winsize {
+            ws_row: ws.num_lines.max(1),
+            ws_col: ws.num_cols.max(1),
+            ws_xpixel: ws.num_cols.saturating_mul(ws.cell_width),
+            ws_ypixel: ws.num_lines.saturating_mul(ws.cell_height),
+        };
+        // SAFETY: standard `TIOCSWINSZ` ioctl on valid master PTY descriptor.
+        unsafe {
+            let _ = libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &win);
+        }
+    }
+
+    pub fn set_palette(&self, palette: Box<[VteRgb; COLOR_COUNT]>) {
+        *self.palette.lock() = palette;
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.poller.notify();
+    }
 }
 
-pub struct IoLoop<L: EventListener> {
-    poller: Arc<Poller>,
-    pty: tty::Pty,
-    rx: Receiver<Msg>,
-    tx: mpsc::Sender<Msg>,
-    terminal: Arc<FairMutex<Term<L>>>,
-    listener: L,
-    replies: Arc<PtyReplies>,
+/// Spawns the dedicated single-pass PTY reader thread and returns its direct [`PtyWriter`].
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_io(
+    term: Arc<Mutex<Term>>,
     shared: Arc<SharedState>,
     palette: Box<[VteRgb; COLOR_COUNT]>,
     window_size: WindowSize,
-    filter: Filter,
-    graphics: Graphics,
-    /// What finds a shell's marks in the output, and the commands they tell of.
-    marks: commands::Scanner,
-    /// What finds the questions the parser leaves unanswered.
-    queries: queries::Scanner,
+    cell_px: (f32, f32),
+    pty: PtyHandle,
+    images: graphics::Shared,
     commands: commands::Shared,
-    /// A cell's size in pixels, which an image's size in cells follows from.
-    cell: (f32, f32),
-}
-
-enum StoredPiece {
-    Held([u8; 2], u8),
-    Slice(usize, usize),
-    Command(Vec<u8>),
-}
-
-#[derive(Default)]
-struct State {
-    queue: VecDeque<Cow<'static, [u8]>>,
-    /// What is being written, and how much of it has been.
-    writing: Option<(Cow<'static, [u8]>, usize)>,
-    parser: ansi::Processor,
-    /// Reused scratch buffers for escape-sequence splitting and direct replies.
-    pieces: Vec<StoredPiece>,
-    queries: Vec<(usize, queries::Query)>,
-    marks: Vec<(usize, commands::Mark)>,
-    replies: Vec<Reply>,
-}
-
-impl<L: EventListener + Send + 'static> IoLoop<L> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        terminal: Arc<FairMutex<Term<L>>>,
-        listener: L,
-        replies: Arc<PtyReplies>,
-        shared: Arc<SharedState>,
-        palette: Box<[VteRgb; COLOR_COUNT]>,
-        window_size: WindowSize,
-        pty: tty::Pty,
-        images: Shared,
-        commands: commands::Shared,
-        cell: (f32, f32),
-    ) -> io::Result<IoLoop<L>> {
-        let (tx, rx) = mpsc::channel();
-        Ok(IoLoop {
-            poller: Poller::new()?.into(),
-            pty,
-            rx,
-            tx,
-            terminal,
-            listener,
-            replies,
-            shared,
-            palette,
-            window_size,
-            filter: Filter::default(),
-            graphics: Graphics::new(images),
-            marks: commands::Scanner::default(),
-            queries: queries::Scanner::default(),
-            commands,
-            cell,
-        })
+) -> io::Result<Arc<PtyWriter>> {
+    let poller = Arc::new(Poller::new()?);
+    let master_fd = pty.master.as_raw_fd();
+    // SAFETY: `pty.master` stays alive inside `writer` for the entire lifetime of the loop,
+    // and we remove `master_fd` from `poller` before returning.
+    unsafe {
+        poller.add_with_mode(&pty.master, Event::readable(PTY_KEY), PollMode::Level)?;
     }
+    let writer = Arc::new(PtyWriter {
+        master: pty.master,
+        poller: poller.clone(),
+        pending: Mutex::new(VecDeque::new()),
+        write_armed: AtomicBool::new(false),
+        palette: Mutex::new(palette),
+        window_size: Mutex::new(window_size),
+        cell_px: Mutex::new(cell_px),
+        shutdown: AtomicBool::new(false),
+    });
+    let child_pid = pty.child_pid;
+    let loop_writer = writer.clone();
 
-    pub fn sender(&self) -> Sender {
-        Sender { tx: self.tx.clone(), poller: self.poller.clone() }
-    }
+    std::thread::Builder::new().name(format!("pty-{child_pid}")).spawn(move || {
+        run_loop(term, shared, loop_writer, poller, master_fd, child_pid, images, commands);
+    })?;
 
-    /// Moves any pending parser replies captured during `parser.advance` into `state.queue`.
-    #[inline]
-    fn flush_replies(
-        replies: &PtyReplies,
-        palette: &[VteRgb; COLOR_COUNT],
-        window_size: WindowSize,
-        state: &mut State,
-        term: &Term<L>,
-    ) {
-        if !replies.has_pending() {
-            return;
+    Ok(writer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop(
+    term: Arc<Mutex<Term>>,
+    shared: Arc<SharedState>,
+    writer: Arc<PtyWriter>,
+    poller: Arc<Poller>,
+    master_fd: RawFd,
+    child_pid: u32,
+    images: graphics::Shared,
+    commands: commands::Shared,
+) {
+    let mut parser = Parser::new();
+    let mut graphics = Graphics::new(images);
+    let mut buf = vec![0u8; READ_BUF_BYTES];
+    let mut events = Events::new();
+    let mut sync_since: Option<Instant> = None;
+    let mut sync_dirty = false;
+    let mut deferred_apc: Vec<Vec<u8>> = Vec::new();
+    let mut fed_bytes: usize = 0;
+    let mut marks_active = false;
+    let mut saw_cursor_up = false;
+    let mut want_write = false;
+
+    loop {
+        if writer.shutdown.load(Ordering::Acquire) {
+            break;
         }
-        replies.drain_into(&mut state.replies);
-        for reply in state.replies.drain(..) {
-            let bytes = match reply {
-                Reply::Bytes(bytes) => bytes,
-                Reply::Color(index, format) => {
-                    let color = term.colors()[index].unwrap_or_else(|| {
-                        palette.get(index).copied().unwrap_or(palette[NamedColor::Foreground as usize])
-                    });
-                    Cow::Owned(format(color).into_bytes())
-                },
-                Reply::TextArea(format) => Cow::Owned(format(window_size).into_bytes()),
-            };
-            if !bytes.is_empty() {
-                state.queue.push_back(bytes);
+        let need_write = writer.write_armed.load(Ordering::Acquire);
+        if need_write != want_write {
+            want_write = need_write;
+            let ev = if want_write { Event::all(PTY_KEY) } else { Event::readable(PTY_KEY) };
+            let _ = poller.modify_with_mode(&*writer.master, ev, PollMode::Level);
+        }
+        let timeout = sync_since.map(|since| SYNC_TIMEOUT.saturating_sub(since.elapsed()));
+        events.clear();
+        if let Err(e) = poller.wait(&mut events, timeout) {
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if writer.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        if want_write && writer.flush_pending() {
+            want_write = false;
+            let _ = poller.modify_with_mode(&*writer.master, Event::readable(PTY_KEY), PollMode::Level);
+        }
+
+        // Flush synchronized output if the timeout expired while waiting for `?2026l`.
+        if events.is_empty() {
+            if sync_dirty && sync_since.is_some_and(|s| s.elapsed() >= SYNC_TIMEOUT) {
+                sync_since = None;
+                sync_dirty = false;
+                shared.generation.fetch_add(1, Ordering::Release);
+                shared.signal_wakeup();
+            }
+            continue;
+        }
+
+        let mut eof = false;
+        let read_start = Instant::now();
+        let mut total_read = 0usize;
+        let mut any_changed = false;
+        let mut commands_changed = false;
+        let mut last_mode;
+
+        let mut pending_off = 0usize;
+        let mut pending_len = 0usize;
+
+        'drain: loop {
+            let mut locked_bytes = 0usize;
+            let mut would_block = false;
+            let mut guard = term.lock();
+            loop {
+                if pending_off >= pending_len {
+                    match nonblock_read(master_fd, &mut buf) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        },
+                        Ok(n) => {
+                            total_read += n;
+                            pending_off = 0;
+                            pending_len = n;
+                        },
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            would_block = true;
+                            break;
+                        },
+                        Err(e) => {
+                            // Linux returns EIO on the master PTY when the slave side closes.
+                            if e.raw_os_error() == Some(libc::EIO) {
+                                eof = true;
+                            }
+                            would_block = true;
+                            break;
+                        },
+                    }
+                }
+                let slice = &buf[pending_off..pending_len];
+                any_changed = true;
+                let mut cb = PtyCallbacks {
+                    writer: &writer,
+                    shared: &shared,
+                    commands: &commands,
+                    deferred_apc: &mut deferred_apc,
+                    fed_bytes: &mut fed_bytes,
+                    marks_active: &mut marks_active,
+                    saw_cursor_up: &mut saw_cursor_up,
+                    commands_changed: &mut commands_changed,
+                    last_pos: 0,
+                };
+                let consumed = parser.advance(&mut guard, slice, &mut cb);
+                pending_off += consumed;
+                locked_bytes += consumed;
+                let tail = consumed.saturating_sub(cb.last_pos);
+                if tail > 0 {
+                    *cb.fed_bytes = cb.fed_bytes.saturating_add(tail);
+                }
+                if !deferred_apc.is_empty() && consumed < slice.len() {
+                    // Final Kitty APC chunk ended mid-buffer: drop the lock to decode and apply at this exact cursor.
+                    break;
+                }
+                if locked_bytes >= MAX_LOCKED_READ {
+                    break;
+                }
+            }
+            last_mode = guard.mode();
+            shared.mode.store(last_mode.bits(), Ordering::Release);
+            drop(guard);
+
+            // Decode Kitty graphics images *outside* `term.lock()` so painting never stalls on PNG/zlib.
+            if !deferred_apc.is_empty() {
+                let cell = *writer.cell_px.lock();
+                let mut steps = Vec::with_capacity(deferred_apc.len());
+                for raw in deferred_apc.drain(..) {
+                    if let Some(step) = graphics.receive(&raw) {
+                        steps.push(step);
+                    }
+                }
+                if !steps.is_empty() {
+                    let mut guard = term.lock();
+                    for step in steps {
+                        if let Some(reply) = graphics.apply(step, &mut guard, cell) {
+                            writer.write_reply(&reply);
+                        }
+                        fed_bytes = fed_bytes.saturating_add(graphics::MAX_ROWS);
+                    }
+                    last_mode = guard.mode();
+                    shared.mode.store(last_mode.bits(), Ordering::Release);
+                }
+            }
+
+            if (would_block || eof) && pending_off >= pending_len {
+                break 'drain;
             }
         }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn process_text(
-        queries_scanner: &mut queries::Scanner,
-        marks_scanner: &mut commands::Scanner,
-        commands_log: &commands::Shared,
-        shared: &SharedState,
-        replies: &PtyReplies,
-        palette: &[VteRgb; COLOR_COUNT],
-        window_size: WindowSize,
-        cell: (f32, f32),
-        state: &mut State,
-        term: &mut Term<L>,
-        bytes: &[u8],
-    ) {
-        state.queries.clear();
-        queries_scanner.feed(bytes, |end, query| state.queries.push((end, query)));
-        let mut done = 0;
-        let query_count = state.queries.len();
-        for idx in 0..query_count {
-            let (end, query) = state.queries[idx];
-            let (applied, has_commands) = commands::advance_with(
-                marks_scanner,
-                commands_log,
-                &mut state.parser,
-                term,
-                &bytes[done..end],
-                &mut state.marks,
-            );
-            if applied {
+        if any_changed {
+            let in_sync = last_mode.contains(TermMode::SYNC_UPDATE);
+            crate::lag::read(read_start, total_read);
+            if commands_changed {
                 shared.commands_dirty.store(true, Ordering::Release);
             }
-            if has_commands {
-                shared.has_commands.store(true, Ordering::Release);
-            }
-            done = end;
-            // the parser answers what was asked before this when it gets to it,
-            // which is at the end of a synchronized update: that is now
-            if state.parser.sync_bytes_count() > 0 {
-                state.parser.stop_sync(term);
-            }
-            Self::flush_replies(replies, palette, window_size, state, term);
-            state.queue.push_back(Cow::Owned(query.answer(cell).into_bytes()));
-        }
-        let (applied, has_commands) = commands::advance_with(
-            marks_scanner,
-            commands_log,
-            &mut state.parser,
-            term,
-            &bytes[done..],
-            &mut state.marks,
-        );
-        if applied {
-            shared.commands_dirty.store(true, Ordering::Release);
-        }
-        if has_commands {
-            shared.has_commands.store(true, Ordering::Release);
-        }
-        Self::flush_replies(replies, palette, window_size, state, term);
-    }
-
-    fn collect_pieces(filter: &mut Filter, pieces: &mut Vec<StoredPiece>, input: &[u8]) {
-        let base = input.as_ptr() as usize;
-        let end_addr = base + input.len();
-        pieces.clear();
-        filter.feed(input, |piece| match piece {
-            Piece::Text(bytes) => {
-                let addr = bytes.as_ptr() as usize;
-                if addr >= base && addr + bytes.len() <= end_addr {
-                    pieces.push(StoredPiece::Slice(addr - base, addr - base + bytes.len()));
-                } else {
-                    let mut held = [0u8; 2];
-                    let len = bytes.len().min(2);
-                    held[..len].copy_from_slice(&bytes[..len]);
-                    pieces.push(StoredPiece::Held(held, len as u8));
-                }
-            },
-            Piece::Command(command) => pieces.push(StoredPiece::Command(command)),
-        });
-    }
-
-    /// Reads all there is to read. The grid is locked while it is parsed
-    /// into, and let go of while an image is decoded.
-    fn read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<()> {
-        let mut unprocessed = 0;
-        let mut processed = 0;
-        let started = Instant::now();
-        // the next lock of the grid is this thread's
-        let mut lease = Some(self.terminal.lease());
-        let mut terminal = None;
-
-        loop {
-            match self.pty.reader().read(&mut buf[unprocessed..]) {
-                Ok(0) if unprocessed == 0 => break,
-                Ok(got) => unprocessed += got,
-                Err(e) => match e.kind() {
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock => {
-                        if unprocessed == 0 {
-                            break;
-                        }
-                    },
-                    _ => return Err(e),
-                },
-            }
-
-            if terminal.is_none() {
-                terminal = match self.terminal.try_lock_unfair() {
-                    // the window is drawing: read on, unless the buffer is full
-                    None if unprocessed >= READ_BUFFER => Some(self.terminal.lock_unfair()),
-                    None => continue,
-                    locked => locked,
-                };
-            }
-
-            let chunk = &buf[..unprocessed];
-            let mut offset = 0;
-            while offset < chunk.len() {
-                let step = if self.filter.is_text() && self.queries.is_text() && self.marks.is_text() {
-                    let track_move_up = self.marks.is_active();
-                    let (safe, moved_up) = scan_plain_prefix(&chunk[offset..], track_move_up);
-                    if safe > 0 {
-                        let term = terminal.get_or_insert_with(|| self.terminal.lock_unfair());
-                        state.parser.advance(&mut **term, &chunk[offset..offset + safe]);
-                        self.marks.record_fed(safe, moved_up);
-                        Self::flush_replies(&self.replies, &self.palette, self.window_size, state, &**term);
-                        offset += safe;
-                        if offset == chunk.len() {
-                            break;
-                        }
-                    }
-                    interesting_span(&chunk[offset..])
-                } else {
-                    continuation_span(&chunk[offset..])
-                };
-                let slice = &chunk[offset..offset + step];
-                let mut pieces = std::mem::take(&mut state.pieces);
-                Self::collect_pieces(&mut self.filter, &mut pieces, slice);
-                for piece in pieces.drain(..) {
-                    match piece {
-                        StoredPiece::Held(held, len) => {
-                            let term = terminal.get_or_insert_with(|| self.terminal.lock_unfair());
-                            Self::process_text(
-                                &mut self.queries,
-                                &mut self.marks,
-                                &self.commands,
-                                &self.shared,
-                                &self.replies,
-                                &self.palette,
-                                self.window_size,
-                                self.cell,
-                                state,
-                                &mut **term,
-                                &held[..usize::from(len)],
-                            );
-                        },
-                        StoredPiece::Slice(start, end) => {
-                            let term = terminal.get_or_insert_with(|| self.terminal.lock_unfair());
-                            Self::process_text(
-                                &mut self.queries,
-                                &mut self.marks,
-                                &self.commands,
-                                &self.shared,
-                                &self.replies,
-                                &self.palette,
-                                self.window_size,
-                                self.cell,
-                                state,
-                                &mut **term,
-                                &slice[start..end],
-                            );
-                        },
-                        StoredPiece::Command(command) => {
-                            // reading an image takes a while: the window may have the grid meanwhile
-                            terminal = None;
-                            drop(lease.take());
-                            let step = self.graphics.receive(&command);
-                            lease = Some(self.terminal.lease());
-                            if let Some(step) = step {
-                                let term = terminal.get_or_insert_with(|| self.terminal.lock_unfair());
-                                // Inside a synchronized update the parser holds the text back until
-                                // the update ends. The image belongs between that text, so the
-                                // update is ended here: in order matters more than all at once.
-                                if state.parser.sync_bytes_count() > 0 {
-                                    state.parser.stop_sync(&mut **term);
-                                }
-                                Self::flush_replies(&self.replies, &self.palette, self.window_size, state, &**term);
-                                if let Some(said) = self.graphics.apply(step, &mut **term, self.cell) {
-                                    state.queue.push_back(Cow::Owned(said));
-                                }
-                                // an image moves what stands above it up by its rows, for a few bytes
-                                self.commands.lock().unwrap().wrote(crate::graphics::MAX_ROWS);
-                            }
-                        },
-                    }
-                }
-                state.pieces = pieces;
-                offset += step;
-            }
-
-            // Deliver query replies (CPR, DA, XTVERSION, OSC colors) immediately without
-            // waiting for the rest of a 64 KiB read burst or a second epoll roundtrip.
-            if state.writing.is_some() || !state.queue.is_empty() {
-                write_pty(&mut self.pty, state)?;
-            }
-
-            processed += unprocessed;
-            unprocessed = 0;
-            if processed >= MAX_LOCKED_READ {
-                break;
-            }
-        }
-        let changed = state.parser.sync_bytes_count() < processed && processed > 0;
-        if let Some(ref term) = terminal {
-            self.shared.mode.store(term.mode().bits(), Ordering::Release);
-        }
-        if changed {
-            self.shared.generation.fetch_add(1, Ordering::Release);
-        }
-        drop(terminal);
-        drop(lease);
-        if processed > 0 {
-            crate::lag::read(started, processed);
-        }
-
-        // nothing to draw if all of it was inside a synchronized update
-        if changed {
-            self.listener.send_event(Event::Wakeup);
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, state: &mut State) -> io::Result<()> {
-        write_pty(&mut self.pty, state)
-    }
-
-    pub fn spawn(mut self) {
-        let thread = std::thread::Builder::new().name("PTY reader".into());
-        let _ = thread.spawn(move || {
-            let mut state = State::default();
-            let mut buf = vec![0u8; READ_BUFFER];
-            let mut interest = Interest::readable(0);
-            // SAFETY: the PTY outlives its registration, which is taken back before this returns
-            if unsafe { self.pty.register(&self.poller, interest, PollMode::Level) }.is_err() {
-                return;
-            }
-            let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
-
-            'run: loop {
-                // a synchronized update that never ends is ended for it
-                let timeout =
-                    state.parser.sync_timeout().sync_timeout().map(|at| at.saturating_duration_since(Instant::now()));
-                events.clear();
-                if let Err(e) = self.poller.wait(&mut events, timeout) {
-                    match e.kind() {
-                        ErrorKind::Interrupted => continue,
-                        _ => break,
-                    }
-                }
-
-                let mut got_message = false;
-                let mut got_input = false;
-                while let Ok(message) = self.rx.try_recv() {
-                    got_message = true;
-                    match message {
-                        Msg::Input(bytes) => {
-                            state.queue.push_back(bytes);
-                            got_input = true;
-                        },
-                        Msg::Resize(size, cell) => {
-                            self.window_size = size;
-                            self.cell = cell;
-                            self.pty.on_resize(size);
-                        },
-                        Msg::Palette(palette) => self.palette = palette,
-                        Msg::Shutdown => break 'run,
-                    }
-                }
-                if events.is_empty() && !got_message {
-                    {
-                        let mut term = self.terminal.lock();
-                        state.parser.stop_sync(&mut *term);
-                        Self::flush_replies(&self.replies, &self.palette, self.window_size, &mut state, &*term);
-                        self.shared.mode.store(term.mode().bits(), Ordering::Release);
-                    }
-                    self.shared.generation.fetch_add(1, Ordering::Release);
-                    if (state.writing.is_some() || !state.queue.is_empty()) && self.write(&mut state).is_err() {
-                        break 'run;
-                    }
-                    self.listener.send_event(Event::Wakeup);
-                    let needs_write = state.writing.is_some() || !state.queue.is_empty();
-                    if needs_write != interest.writable {
-                        interest.writable = needs_write;
-                        if self.pty.reregister(&self.poller, interest, PollMode::Level).is_err() {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-
-                // Write newly queued keystrokes eagerly on the non-blocking PTY instead of
-                // arming EPOLLOUT and paying an extra epoll_ctl + epoll_wait roundtrip.
-                if got_input && !interest.writable && self.write(&mut state).is_err() {
-                    break 'run;
-                }
-
-                for event in events.iter() {
-                    match event.key {
-                        PTY_CHILD_EVENT => {
-                            if let Some(tty::ChildEvent::Exited(status)) = self.pty.next_child_event() {
-                                if let Some(status) = status {
-                                    self.listener.send_event(Event::ChildExit(status));
-                                }
-                                // what the program said last is still to be read
-                                let _ = self.read(&mut state, &mut buf);
-                                self.terminal.lock().exit();
-                                self.shared.generation.fetch_add(1, Ordering::Release);
-                                self.listener.send_event(Event::Wakeup);
-                                break 'run;
-                            }
-                        },
-                        PTY_READ_WRITE => {
-                            if event.is_interrupt() {
-                                continue;
-                            }
-                            if event.readable
-                                && let Err(e) = self.read(&mut state, &mut buf)
-                            {
-                                // the program hung up: its exit is the next event
-                                if e.raw_os_error() == Some(EIO) {
-                                    continue;
-                                }
-                                break 'run;
-                            }
-                            if event.writable && self.write(&mut state).is_err() {
-                                break 'run;
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-
-                // Only watch EPOLLOUT when a non-blocking write actually left bytes behind.
-                let needs_write = state.writing.is_some() || !state.queue.is_empty();
-                if needs_write != interest.writable {
-                    interest.writable = needs_write;
-                    if self.pty.reregister(&self.poller, interest, PollMode::Level).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = self.pty.deregister(&self.poller);
-        });
-    }
-}
-
-/// Drains queued bytes to the non-blocking PTY writer until empty or `WouldBlock`.
-fn write_pty(pty: &mut tty::Pty, state: &mut State) -> io::Result<()> {
-    loop {
-        let Some((bytes, written)) = state.writing.take().or_else(|| state.queue.pop_front().map(|b| (b, 0))) else {
-            return Ok(());
-        };
-        match pty.writer().write(&bytes[written..]) {
-            Ok(0) => {
-                state.writing = Some((bytes, written));
-                return Ok(());
-            },
-            Ok(n) if written + n < bytes.len() => {
-                crate::lag::written(n);
-                state.writing = Some((bytes, written + n))
-            },
-            Ok(n) => crate::lag::written(n),
-            Err(e) => {
-                state.writing = Some((bytes, written));
-                return match e.kind() {
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock => Ok(()),
-                    _ => Err(e),
-                };
-            },
-        }
-    }
-}
-
-/// Fast SWAR search for the first ESC (`0x1b`) byte in `bytes`.
-#[inline]
-fn find_esc(bytes: &[u8]) -> Option<usize> {
-    const ESC_WORD: u64 = u64::from_ne_bytes([0x1b; 8]);
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-
-    let mut offset = 0;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &chunk in chunks {
-        let word = u64::from_ne_bytes(chunk);
-        let diff = word ^ ESC_WORD;
-        let has_zero = diff.wrapping_sub(LO) & !diff & HI;
-        if has_zero != 0 {
-            let lane = if cfg!(target_endian = "little") {
-                (has_zero.trailing_zeros() / 8) as usize
+            if in_sync {
+                sync_since.get_or_insert_with(Instant::now);
+                sync_dirty = true;
             } else {
-                (has_zero.leading_zeros() / 8) as usize
-            };
-            return Some(offset + lane);
+                sync_since = None;
+                sync_dirty = false;
+                shared.generation.fetch_add(1, Ordering::Release);
+                shared.signal_wakeup();
+            }
         }
-        offset += 8;
+
+        if eof {
+            break;
+        }
     }
-    remainder.iter().position(|&b| b == 0x1b).map(|pos| offset + pos)
+
+    let _ = poller.delete(&*writer.master);
+    // Tell the child to hang up if the pane closed before it exited, then reap without blocking forever.
+    if writer.shutdown.load(Ordering::Acquire) {
+        // SAFETY: sending SIGHUP to the child's process group / pid.
+        unsafe {
+            libc::kill(-(child_pid as libc::pid_t), libc::SIGHUP);
+        }
+    }
+    unsafe {
+        let mut status = 0;
+        let _ = libc::waitpid(child_pid as libc::pid_t, &mut status, libc::WNOHANG);
+    }
+    shared.push_event(TermEvent::Exited);
 }
 
-/// Scans the longest prefix of `input` guaranteed to contain no Kitty graphics command,
-/// no XTVERSION/CellSize query, no OSC command/notification mark, and no split prefix at EOF.
-/// When `track_move_up` is true, also reports conservatively if any skipped escape could move the cursor up.
-fn scan_plain_prefix(input: &[u8], track_move_up: bool) -> (usize, bool) {
-    let mut i = 0;
-    let mut may_move_up = false;
-    while let Some(rel) = find_esc(&input[i..]) {
-        let esc = i + rel;
-        let Some(&next) = input.get(esc + 1) else {
-            return (esc, may_move_up);
+struct PtyCallbacks<'a> {
+    writer: &'a PtyWriter,
+    shared: &'a SharedState,
+    commands: &'a commands::Shared,
+    deferred_apc: &'a mut Vec<Vec<u8>>,
+    fed_bytes: &'a mut usize,
+    marks_active: &'a mut bool,
+    saw_cursor_up: &'a mut bool,
+    commands_changed: &'a mut bool,
+    last_pos: usize,
+}
+
+impl Callbacks for PtyCallbacks<'_> {
+    #[inline]
+    fn reply(&mut self, bytes: &[u8]) {
+        self.writer.write_reply(bytes);
+    }
+
+    #[inline]
+    fn event(&mut self, event: TermEvent) {
+        self.shared.push_event(event);
+    }
+
+    fn osc_mark(&mut self, term: &mut Term, payload: &[u8], end_pos: usize) {
+        let Some(mark) = commands::Mark::parse(payload) else {
+            return;
         };
-        match next {
-            b'[' => {
-                let Some(&b2) = input.get(esc + 2) else {
-                    return (esc, may_move_up);
-                };
-                if b2 == b'>' || b2 < 0x20 || b2 == 0x7f {
-                    return (esc, may_move_up);
-                }
-                let advance_to = if b2 == b'1' {
-                    let Some(&b3) = input.get(esc + 3) else {
-                        return (esc, may_move_up);
-                    };
-                    if b3 == b'6' || b3 < 0x20 || b3 == 0x7f {
-                        return (esc, may_move_up);
-                    }
-                    esc + 4
-                } else {
-                    esc + 3
-                };
-                if track_move_up && !may_move_up {
-                    let mut j = esc + 2;
-                    loop {
-                        let Some(&byte) = input.get(j) else {
-                            may_move_up = true;
-                            break;
-                        };
-                        j += 1;
-                        if (0x40..=0x7e).contains(&byte) {
-                            if !matches!(
-                                byte,
-                                b'm' | b'K'
-                                    | b'G'
-                                    | b'C'
-                                    | b'D'
-                                    | b'B'
-                                    | b'E'
-                                    | b'X'
-                                    | b'P'
-                                    | b'@'
-                                    | b'S'
-                                    | b'h'
-                                    | b'l'
-                                    | b'n'
-                                    | b'c'
-                                    | b'q'
-                                    | b't'
-                            ) {
-                                may_move_up = true;
-                            }
-                            break;
-                        }
-                        if matches!(byte, 0x1b | 0x18 | 0x1a) {
-                            break;
-                        }
-                    }
-                }
-                i = advance_to;
-            },
-            b']' => {
-                let Some(&b2) = input.get(esc + 2) else {
-                    return (esc, may_move_up);
-                };
-                if matches!(b2, b'1' | b'7' | b'9') {
-                    return (esc, may_move_up);
-                }
-                if b2 == 0x1b {
-                    i = esc + 2;
-                } else {
-                    i = esc + 3;
-                }
-            },
-            b'_' => {
-                let Some(&b2) = input.get(esc + 2) else {
-                    return (esc, may_move_up);
-                };
-                if b2 == b'G' {
-                    return (esc, may_move_up);
-                }
-                if b2 == 0x1b {
-                    i = esc + 2;
-                } else {
-                    if track_move_up {
-                        may_move_up = true;
-                    }
-                    i = esc + 3;
-                }
-            },
-            0x1b => {
-                if track_move_up {
-                    may_move_up = true;
-                }
-                i = esc + 1;
-            },
-            b'\\' => i = esc + 2,
-            _ => {
-                if track_move_up {
-                    may_move_up = true;
-                }
-                i = esc + 2;
-            },
+        *self.marks_active = true;
+        *self.commands_changed = true;
+        let mut log = self.commands.lock().unwrap();
+        let delta = end_pos.saturating_sub(self.last_pos);
+        self.last_pos = end_pos;
+        let bytes = std::mem::take(self.fed_bytes).saturating_add(delta);
+        log.wrote(bytes);
+        if std::mem::take(self.saw_cursor_up) {
+            log.note_cursor_up();
+        }
+        log.apply(mark, term);
+        if !log.is_empty() {
+            self.shared.has_commands.store(true, Ordering::Release);
         }
     }
-    (input.len(), may_move_up)
-}
 
-/// Bounds a single interesting escape sequence starting at `input[0] == 0x1b` so the
-/// caller drops right back into `scan_plain_prefix` instead of scanning the whole chunk 3 times.
-fn interesting_span(input: &[u8]) -> usize {
-    if input.len() < 3 || input[0] != 0x1b {
-        return input.len();
+    fn apc_graphics(&mut self, _term: &mut Term, payload: &[u8]) -> bool {
+        self.deferred_apc.push(payload.to_vec());
+        // Yield immediately on final chunks (`m != 1`) so placement happens at the exact cursor cell.
+        let header = memchr::memchr(b';', payload).map_or(payload, |i| &payload[..i]);
+        !header.split(|&b| b == b',').any(|kv| kv == b"m=1")
     }
-    match input[1] {
-        b'[' => {
-            let mut j = 2;
-            while j < input.len() {
-                let b = input[j];
-                if (0x40..=0x7e).contains(&b) || matches!(b, 0x18 | 0x1a) {
-                    return j + 1;
-                }
-                if b == 0x1b {
-                    return j;
-                }
-                j += 1;
-            }
-            input.len()
-        },
-        b']' => {
-            let mut j = 2;
-            while j < input.len() {
-                match input[j] {
-                    0x07 | 0x18 | 0x1a => return j + 1,
-                    0x1b => {
-                        return if input.get(j + 1) == Some(&b'\\') {
-                            j + 2
-                        } else if j + 1 == input.len() {
-                            input.len()
-                        } else {
-                            j
-                        };
-                    },
-                    _ => j += 1,
-                }
-            }
-            input.len()
-        },
-        b'_' => {
-            let j = 3;
-            if let Some(rel) = find_esc(&input[j..]) {
-                let esc = j + rel;
-                return if input.get(esc + 1) == Some(&b'\\') {
-                    esc + 2
-                } else if esc + 1 == input.len() {
-                    input.len()
-                } else {
-                    esc
-                };
-            }
-            input.len()
-        },
-        _ => 2.min(input.len()),
+
+    #[inline]
+    fn cursor_moved_up(&mut self) {
+        if *self.marks_active {
+            *self.saw_cursor_up = true;
+        }
+    }
+
+    fn palette_color(&self, index: usize) -> VteRgb {
+        self.writer.palette.lock()[index]
+    }
+
+    #[inline]
+    fn window_size(&self) -> WindowSize {
+        *self.writer.window_size.lock()
     }
 }
 
-/// Bounds the end of an in-progress escape sequence carried over from a prior read chunk.
-fn continuation_span(input: &[u8]) -> usize {
-    let mut j = 0;
-    while j < input.len() {
-        match input[j] {
-            0x07 | 0x18 | 0x1a => return j + 1,
-            0x1b => {
-                return if input.get(j + 1) == Some(&b'\\') {
-                    j + 2
-                } else if j + 1 == input.len() {
-                    input.len()
-                } else {
-                    (j).max(1)
-                };
-            },
-            _ => j += 1,
-        }
-    }
-    input.len()
+#[inline]
+fn nonblock_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `fd` is a valid open descriptor and `buf` is writable.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[inline]
+fn nonblock_write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    // SAFETY: `fd` is a valid open descriptor and `buf` is readable.
+    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+}
 
-    /// Runs the original three-scanner pipeline to verify single-pass splitting matches it bit for bit.
-    fn reference_scan(chunks: &[&[u8]]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<queries::Query>, Vec<commands::Mark>) {
-        let mut filter = Filter::default();
-        let mut qscan = queries::Scanner::default();
-        let mut mscan = commands::Scanner::default();
-        let mut text = Vec::new();
-        let mut cmds = Vec::new();
-        let mut qs = Vec::new();
-        let mut ms = Vec::new();
-        for chunk in chunks {
-            filter.feed(chunk, |piece| match piece {
-                Piece::Text(bytes) => {
-                    text.extend_from_slice(bytes);
-                    qscan.feed(bytes, |_, q| qs.push(q));
-                    mscan.feed(bytes, |_, m| ms.push(m));
-                },
-                Piece::Command(cmd) => cmds.push(cmd),
-            });
-        }
-        (text, cmds, qs, ms)
-    }
-
-    fn fast_scan(chunks: &[&[u8]]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<queries::Query>, Vec<commands::Mark>) {
-        let mut filter = Filter::default();
-        let mut qscan = queries::Scanner::default();
-        let mut mscan = commands::Scanner::default();
-        let mut text = Vec::new();
-        let mut cmds = Vec::new();
-        let mut qs = Vec::new();
-        let mut ms = Vec::new();
-        for chunk in chunks {
-            let mut offset = 0;
-            while offset < chunk.len() {
-                if filter.is_text() && qscan.is_text() && mscan.is_text() {
-                    let (safe, _) = scan_plain_prefix(&chunk[offset..], true);
-                    if safe > 0 {
-                        text.extend_from_slice(&chunk[offset..offset + safe]);
-                        offset += safe;
-                        if offset == chunk.len() {
-                            break;
-                        }
-                    }
-                    let step = interesting_span(&chunk[offset..]);
-                    filter.feed(&chunk[offset..offset + step], |piece| match piece {
-                        Piece::Text(bytes) => {
-                            text.extend_from_slice(bytes);
-                            qscan.feed(bytes, |_, q| qs.push(q));
-                            mscan.feed(bytes, |_, m| ms.push(m));
-                        },
-                        Piece::Command(cmd) => cmds.push(cmd),
-                    });
-                    offset += step;
-                } else {
-                    let step = continuation_span(&chunk[offset..]);
-                    filter.feed(&chunk[offset..offset + step], |piece| match piece {
-                        Piece::Text(bytes) => {
-                            text.extend_from_slice(bytes);
-                            qscan.feed(bytes, |_, q| qs.push(q));
-                            mscan.feed(bytes, |_, m| ms.push(m));
-                        },
-                        Piece::Command(cmd) => cmds.push(cmd),
-                    });
-                    offset += step;
-                }
-            }
-        }
-        (text, cmds, qs, ms)
-    }
-
-    #[test]
-    fn single_pass_matches_three_scanners_across_all_splits() {
-        let stream = concat!(
-            "plain text 0123456789 ",
-            "\x1b[38;2;12;34;56mrgb\x1b[0m",
-            "\x1b[1mbold\x1b[16t\x1b[>q\x1b[>0q",
-            "\x1b[1\x076t",
-            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x07",
-            "\x1b]133;A\x07$ \x1b]133;B\x1b\\echo hi\x1b]133;C\x07",
-            "\x1b]777;notify;hi;done\x07",
-            "\x1b]9;ping\x07",
-            "\x1b_Gi=1,a=q;AAAA\x1b\\",
-            "\x1b_Xnotgfx\x1b\\",
-            "\x1b\x1b[16t\x1b]\x1b]133;D;0\x07",
-            "\x1b[6ntail",
-        )
-        .as_bytes();
-        let expected = reference_scan(&[stream]);
-        assert_eq!(fast_scan(&[stream]), expected);
-        for cut in 1..stream.len() {
-            let (a, b) = stream.split_at(cut);
-            assert_eq!(fast_scan(&[a, b]), expected, "split at {cut}");
-        }
-        for size in [1, 2, 3, 5, 7, 13] {
-            let pieces: Vec<&[u8]> = stream.chunks(size).collect();
-            assert_eq!(fast_scan(&pieces), expected, "chunk size {size}");
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: standard fcntl on open descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+fn set_nonblock(fd: RawFd) -> io::Result<()> {
+    // SAFETY: standard fcntl on open descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT)
+}
+
+fn user_shell() -> String {
+    if let Ok(shell) = std::env::var("SHELL")
+        && !shell.is_empty()
+    {
+        return shell;
+    }
+    // SAFETY: reading the user's passwd entry for the shell path.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null()
+            && !(*pw).pw_shell.is_null()
+            && let Ok(s) = std::ffi::CStr::from_ptr((*pw).pw_shell).to_str()
+            && !s.is_empty()
+        {
+            return s.to_string();
+        }
+    }
+    "/bin/sh".into()
 }

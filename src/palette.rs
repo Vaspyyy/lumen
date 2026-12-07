@@ -1,11 +1,8 @@
 //! From the colors a program asks for to the colors of the theme.
 
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::color::{COUNT as COLOR_COUNT, Colors as Overrides};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb as VteRgb};
-use gpui::Hsla;
-
 use crate::config::{Colors, Rgb};
+use crate::ui_types::{Hsla, pack_rgba_u8};
+use crate::vt::{COLOR_COUNT, Color, Flags, NamedColor, Overrides, PackedColor, VteRgb};
 
 /// Snapshot of the theme's indexed and named palette for direct OSC color query replies on the PTY thread.
 pub fn snapshot(colors: &Colors) -> Box<[VteRgb; COLOR_COUNT]> {
@@ -21,6 +18,7 @@ pub fn snapshot(colors: &Colors) -> Box<[VteRgb; COLOR_COUNT]> {
 /// plus a single-entry cache for adjacent truecolor cells.
 pub struct PaletteLut {
     rgb: [Rgb; COLOR_COUNT],
+    rgba_u32: [u32; COLOR_COUNT],
     hsla: [Hsla; COLOR_COUNT],
     last_spec_rgb: Rgb,
     last_spec_hsla: Hsla,
@@ -31,6 +29,7 @@ impl Default for PaletteLut {
     fn default() -> Self {
         Self {
             rgb: [Rgb(0, 0, 0); COLOR_COUNT],
+            rgba_u32: [0; COLOR_COUNT],
             hsla: [Hsla::default(); COLOR_COUNT],
             last_spec_rgb: Rgb(0, 0, 0),
             last_spec_hsla: Hsla::default(),
@@ -80,12 +79,40 @@ impl PaletteLut {
             if let Some(set) = overrides[index] {
                 self.rgb[index] = Rgb(set.r, set.g, set.b);
             }
-            self.hsla[index] = self.rgb[index].hsla();
+            let c = self.rgb[index];
+            self.rgba_u32[index] = pack_rgba_u8(c.0, c.1, c.2, 255);
+            self.hsla[index] = c.hsla();
         }
         self.has_last_spec = false;
     }
 
     #[inline]
+    pub fn resolve_packed_u32(&self, color: PackedColor, alpha: u8) -> u32 {
+        match color.tag() {
+            PackedColor::TAG_SPEC => {
+                let (r, g, b) = color.rgb_bytes();
+                pack_rgba_u8(r, g, b, alpha)
+            },
+            _ => {
+                let idx = color.index().min(COLOR_COUNT - 1);
+                (self.rgba_u32[idx] & 0x00ff_ffff) | (u32::from(alpha) << 24)
+            },
+        }
+    }
+
+    #[inline]
+    pub fn resolve_packed_rgb(&self, color: PackedColor) -> Rgb {
+        match color.tag() {
+            PackedColor::TAG_SPEC => {
+                let (r, g, b) = color.rgb_bytes();
+                Rgb(r, g, b)
+            },
+            _ => self.rgb[color.index().min(COLOR_COUNT - 1)],
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
     pub fn resolve(&mut self, color: Color) -> Hsla {
         match color {
             Color::Spec(rgb) => {
@@ -105,6 +132,7 @@ impl PaletteLut {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn rgb(&self, color: Color) -> Rgb {
         match color {
             Color::Spec(rgb) => Rgb(rgb.r, rgb.g, rgb.b),
@@ -184,6 +212,7 @@ pub fn rgb(color: Color, overrides: &Overrides, colors: &Colors) -> Rgb {
 /// The colors a cell's text and its background are drawn in, of the two it
 /// was written with: bold text in the bright color where the theme asks for
 /// that, and the two the other way round for inverse text.
+#[allow(dead_code)]
 pub fn drawn(fg: Color, bg: Color, flags: Flags, colors: &Colors) -> (Color, Color) {
     let fg = if flags.contains(Flags::BOLD) && colors.draw_bold_text_with_bright_colors { brighten(fg) } else { fg };
     if flags.contains(Flags::INVERSE) { (bg, fg) } else { (fg, bg) }
@@ -191,6 +220,7 @@ pub fn drawn(fg: Color, bg: Color, flags: Flags, colors: &Colors) -> (Color, Col
 
 /// Whether a cell's background is the pane's own. Nothing is painted for
 /// such a cell: what shows there is what the pane stands on ([`ground`]).
+#[allow(dead_code)]
 pub fn bare(bg: Color) -> bool {
     bg == Color::Named(NamedColor::Background)
 }
@@ -269,6 +299,7 @@ pub fn apart(text: Rgb, behind: Rgb, dim: bool) -> bool {
 
 /// The bright sibling of one of the eight plain colors, for bold text
 /// where the theme asks for that.
+#[allow(dead_code)]
 pub fn brighten(color: Color) -> Color {
     match color {
         Color::Named(name) if (name as usize) < 8 => Color::Indexed(name as u8 + 8),
@@ -301,20 +332,19 @@ mod tests {
         assert_eq!(ground(&overrides, &colors), None);
         assert_eq!(ink(&overrides, &colors), colors.primary.foreground);
         // a light theme, set from inside the terminal: OSC 11 and OSC 10
-        overrides[NamedColor::Background] = Some(alacritty_terminal::vte::ansi::Rgb { r: 250, g: 244, b: 237 });
-        overrides[NamedColor::Foreground] = Some(alacritty_terminal::vte::ansi::Rgb { r: 87, g: 82, b: 121 });
+        overrides[NamedColor::Background] = Some(VteRgb { r: 250, g: 244, b: 237 });
+        overrides[NamedColor::Foreground] = Some(VteRgb { r: 87, g: 82, b: 121 });
         assert_eq!(ground(&overrides, &colors), Some(Rgb(250, 244, 237)));
         assert_eq!(ink(&overrides, &colors), Rgb(87, 82, 121));
         // the theme's own background, set again, is nothing to paint
         let theme = colors.primary.background;
-        overrides[NamedColor::Background] =
-            Some(alacritty_terminal::vte::ansi::Rgb { r: theme.0, g: theme.1, b: theme.2 });
+        overrides[NamedColor::Background] = Some(VteRgb { r: theme.0, g: theme.1, b: theme.2 });
         assert_eq!(ground(&overrides, &colors), None);
     }
 
     #[test]
     fn a_cursor_that_is_seen_on_what_a_program_sets() {
-        let set = |r, g, b| Some(alacritty_terminal::vte::ansi::Rgb { r, g, b });
+        let set = |r, g, b| Some(VteRgb { r, g, b });
         let colors = Colors::default();
         let (lamp, on_lamp) = (colors.cursor.cursor.unwrap(), colors.cursor.text.unwrap());
         assert!((contrast(Rgb(0, 0, 0), Rgb(255, 255, 255)) - 21.).abs() < 0.01);
@@ -373,21 +403,19 @@ mod tests {
         assert!(seen(text, behind, Flags::INVERSE | Flags::DIM));
         // the same color, written in three ways
         let black = colors.normal.black;
-        let spec = Color::Spec(alacritty_terminal::vte::ansi::Rgb { r: black.0, g: black.1, b: black.2 });
+        let spec = Color::Spec(VteRgb { r: black.0, g: black.1, b: black.2 });
         assert!(!seen(Color::Indexed(0), Color::Named(NamedColor::Black), Flags::empty()));
         assert!(!seen(spec, Color::Named(NamedColor::Black), Flags::empty()));
         assert!(!seen(Color::Named(NamedColor::Black), spec, Flags::INVERSE));
         // the theme's background, asked for and written as the text's color
         let ground = colors.primary.background;
-        let like = |by: u8| {
-            Color::Spec(alacritty_terminal::vte::ansi::Rgb { r: ground.0 + by, g: ground.1 + by, b: ground.2 + by })
-        };
+        let like = |by: u8| Color::Spec(VteRgb { r: ground.0 + by, g: ground.1 + by, b: ground.2 + by });
         assert!(!seen(like(0), behind, Flags::empty()));
         assert!(!seen(like(9), behind, Flags::empty()));
         assert!(seen(like(60), behind, Flags::empty()));
         // A background a program has set since is what the pane is filled with: text
         // in that color is not seen on it, and text in the theme's is.
-        let white = alacritty_terminal::vte::ansi::Rgb { r: 255, g: 255, b: 255 };
+        let white = VteRgb { r: 255, g: 255, b: 255 };
         let mut changed = Overrides::default();
         changed[NamedColor::Background] = Some(white);
         changed[1] = Some(white);

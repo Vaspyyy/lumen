@@ -13,23 +13,40 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::{Cell, Hyperlink};
-use alacritty_terminal::term::{Term, TermMode};
-use alacritty_terminal::vte::ansi::Handler;
 use base64::Engine;
-use gpui::RenderImage;
+
+use crate::vt::{Cell, ImageCell, Line, Term, TermMode};
+
+static NEXT_RENDER_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Decoded RGBA8 pixel image owned by the graphics store and cached on the GPU by `id`.
+pub struct RenderImage {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl RenderImage {
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self { id: NEXT_RENDER_IMAGE_ID.fetch_add(1, Ordering::Relaxed), width, height, pixels }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.pixels
+    }
+}
 
 /// What the link of a cell that shows part of an image starts with.
+#[allow(dead_code)]
 const SCHEME: &str = "lumen-image:";
 
 /// The image part a cell shows, if its link is one of lumen's: the
 /// placement, and the cell's column and row within it.
+#[allow(dead_code)]
 pub fn cell_of(uri: &str) -> Option<(u32, usize, usize)> {
     let bytes = uri.as_bytes().strip_prefix(SCHEME.as_bytes())?;
     let (placement, rest) = parse_u32_prefix(bytes)?;
@@ -43,6 +60,7 @@ pub fn cell_of(uri: &str) -> Option<(u32, usize, usize)> {
     Some((placement, col, row))
 }
 
+#[allow(dead_code)]
 #[inline]
 fn parse_u32_prefix(bytes: &[u8]) -> Option<(u32, &[u8])> {
     let mut value: u32 = 0;
@@ -57,6 +75,7 @@ fn parse_u32_prefix(bytes: &[u8]) -> Option<(u32, &[u8])> {
     (count > 0).then_some((value, &bytes[count..]))
 }
 
+#[allow(dead_code)]
 #[inline]
 fn parse_usize_prefix(bytes: &[u8]) -> Option<(usize, &[u8])> {
     let mut value: usize = 0;
@@ -72,6 +91,7 @@ fn parse_usize_prefix(bytes: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 /// A piece of a program's output.
+#[allow(dead_code)]
 pub enum Piece<'a> {
     /// What the terminal's own parser gets.
     Text(&'a [u8]),
@@ -79,6 +99,7 @@ pub enum Piece<'a> {
     Command(Vec<u8>),
 }
 
+#[allow(dead_code)]
 #[derive(Default, Clone, Copy, PartialEq)]
 enum State {
     #[default]
@@ -94,6 +115,7 @@ enum State {
 
 /// Takes graphics commands out of a stream of output that arrives in
 /// arbitrary pieces.
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct Filter {
     state: State,
@@ -107,8 +129,10 @@ pub struct Filter {
 
 /// One escape sequence is one chunk of an image, at most 4096 bytes by the
 /// protocol. Anything far beyond that is not an image being sent.
+#[allow(dead_code)]
 const MAX_COMMAND: usize = 4 << 20;
 
+#[allow(dead_code)]
 impl Filter {
     /// Whether the filter is outside any graphics escape sequence with no held prefix.
     #[inline]
@@ -505,7 +529,7 @@ impl Graphics {
 
     /// Does what a command asks of the grid. Returns the answer for the
     /// program, if it gets one.
-    pub fn apply<L: EventListener>(&mut self, step: Step, term: &mut Term<L>, cell: (f32, f32)) -> Option<Vec<u8>> {
+    pub fn apply(&mut self, step: Step, term: &mut Term, cell: (f32, f32)) -> Option<Vec<u8>> {
         let Step { control, image } = step;
         let mut store = self.store.lock().unwrap();
         // the id the image goes by: the program's, or one made up for its number
@@ -591,19 +615,14 @@ impl Graphics {
     /// Forgets the placements no cell shows any more (scrolled out of the
     /// history, overwritten, cleared), and then the oldest ones if the
     /// images still take too much.
-    fn collect<L: EventListener>(&mut self, term: &Term<L>) {
+    fn collect(&mut self, term: &Term) {
         let alt = term.mode().contains(TermMode::ALT_SCREEN);
         let mut shown = HashSet::new();
         let grid = term.grid();
         for line in term.topmost_line().0..=term.bottommost_line().0 {
-            let row = &grid[Line(line)];
-            for col in 0..term.columns() {
-                let cell = &row[Column(col)];
-                if cell.extra.is_some()
-                    && let Some(link) = cell.hyperlink()
-                    && let Some((placement, _, _)) = cell_of(link.uri())
-                {
-                    shown.insert(placement);
+            if let Some(extra) = grid.row(Line(line)).extra.as_ref() {
+                for &(_, img) in &extra.images {
+                    shown.insert(img.placement);
                 }
             }
         }
@@ -637,14 +656,7 @@ impl Graphics {
 }
 
 /// Puts an image on screen at the cursor.
-fn show<L: EventListener>(
-    store: &mut Store,
-    term: &mut Term<L>,
-    control: &Control,
-    image_id: u32,
-    image: Arc<Image>,
-    cell: (f32, f32),
-) {
+fn show(store: &mut Store, term: &mut Term, control: &Control, image_id: u32, image: Arc<Image>, cell: (f32, f32)) {
     // a placement the program named is moved when it is shown again
     let named = (image_id != 0 && control.placement != 0).then_some((image_id, control.placement));
     if let Some(old) = named.and_then(|key| store.named_placements.get(&key).copied()) {
@@ -696,7 +708,7 @@ fn crop(image: &Image, control: &Control) -> Option<Image> {
     let y = control.y.min(image.height.saturating_sub(1));
     let w = if control.w == 0 { image.width - x } else { control.w.min(image.width - x) };
     let h = if control.h == 0 { image.height - y } else { control.h.min(image.height - y) };
-    let source = image.render.as_bytes(0)?;
+    let source = image.render.as_bytes();
     let (x, y, w, h, width) = (x as usize, y as usize, w as usize, h as usize, image.width as usize);
     let mut pixels = Vec::with_capacity(w * h * 4);
     for row in y..y + h {
@@ -707,14 +719,19 @@ fn crop(image: &Image, control: &Control) -> Option<Image> {
 }
 
 /// Marks the cells an image is shown in, from the cursor on.
-fn place<L: EventListener>(term: &mut Term<L>, placement: u32, cols: usize, rows: usize, stay: bool) {
+fn place(term: &mut Term, placement: u32, cols: usize, rows: usize, stay: bool) {
     let columns = term.columns();
-    let start = term.grid().cursor.point;
-    let mark = |term: &mut Term<L>, line: Line, row: usize| {
+    let start = term.cursor.point;
+    let mark = |term: &mut Term, line: Line, row_idx: usize| {
+        let grid_row = term.grid_mut().row_mut(line);
         for col in 0..cols.min(columns.saturating_sub(start.column.0)) {
-            let cell = &mut term.grid_mut()[line][Column(start.column.0 + col)];
-            *cell = Cell::default();
-            cell.set_hyperlink(Some(Hyperlink::new(Some(placement), format!("{SCHEME}{placement}:{col}:{row}"))));
+            let target = start.column.0 + col;
+            grid_row.clear_cell_extra(target);
+            grid_row.cells[target] = Cell::BLANK;
+            grid_row.set_image(target, Some(ImageCell { placement, col: col as u16, row: row_idx as u16 }));
+        }
+        if grid_row.mark_mask != 0 {
+            grid_row.recompute_mark_summary();
         }
     };
     if stay {
@@ -725,7 +742,7 @@ fn place<L: EventListener>(term: &mut Term<L>, placement: u32, cols: usize, rows
         }
     } else {
         for row in 0..rows {
-            let line = term.grid().cursor.point.line;
+            let line = term.cursor.point.line;
             mark(term, line, row);
             if row + 1 < rows {
                 term.linefeed();
@@ -738,23 +755,30 @@ fn place<L: EventListener>(term: &mut Term<L>, placement: u32, cols: usize, rows
 
 /// Takes the marks of the placements `gone` says yes to off the cells of
 /// these lines.
-fn unmark<L: EventListener>(
-    term: &mut Term<L>,
-    lines: std::ops::RangeInclusive<i32>,
-    mut gone: impl FnMut(u32) -> bool,
-) {
-    let columns = term.columns();
+fn unmark(term: &mut Term, lines: std::ops::RangeInclusive<i32>, mut gone: impl FnMut(u32) -> bool) {
     for line in lines {
-        for col in 0..columns {
-            let cell = &mut term.grid_mut()[Line(line)][Column(col)];
-            if cell.extra.is_none() {
-                continue;
+        let row = term.grid_mut().row_mut(Line(line));
+        let Some(extra) = row.extra.as_mut() else {
+            continue;
+        };
+        if extra.images.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        extra.images.retain(|&(col, img)| {
+            if gone(img.placement) {
+                if let Some(cell) = row.cells.get_mut(col as usize) {
+                    cell.extra_flags &= !crate::vt::extra_flag::IMAGE;
+                }
+                changed = true;
+                false
+            } else {
+                true
             }
-            let Some(link) = cell.hyperlink() else { continue };
-            let Some((placement, _, _)) = cell_of(link.uri()) else { continue };
-            if gone(placement) {
-                cell.set_hyperlink(None);
-            }
+        });
+        if changed {
+            row.prune_extra();
+            row.dirty = true;
         }
     }
 }
@@ -762,7 +786,7 @@ fn unmark<L: EventListener>(
 /// Takes images off the screen: `d=a` all that are visible, `d=i` the ones
 /// of one image (or the one placement of it that `p` names). A capital
 /// letter also forgets the images themselves.
-fn delete<L: EventListener>(store: &mut Store, term: &mut Term<L>, control: &Control) {
+fn delete(store: &mut Store, term: &mut Term, control: &Control) {
     let what = if control.delete == 0 { b'a' } else { control.delete };
     let id = if control.id != 0 { control.id } else { store.numbers.get(&control.number).copied().unwrap_or(0) };
     // which lines to look through, and the one image to take off them (or every image)
@@ -874,18 +898,14 @@ fn load(control: &Control, payload: &[u8]) -> Result<Arc<Image>, String> {
         pixels = image::imageops::thumbnail(&full, w, h).into_raw();
         (width, height) = (w, h);
     }
-    // GPUI wants blue first
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
     Ok(Arc::new(render(pixels, width, height)))
 }
 
-/// An image from BGRA pixels.
+/// An image from RGBA8 pixels ready for `VK_FORMAT_R8G8B8A8_UNORM` upload.
 fn render(pixels: Vec<u8>, width: u32, height: u32) -> Image {
     let bytes = pixels.len();
-    let buffer = image::RgbaImage::from_raw(width, height, pixels).expect("as many pixels as the size says");
-    Image { render: Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])), width, height, bytes }
+    debug_assert_eq!(bytes, width as usize * height as usize * 4);
+    Image { render: Arc::new(RenderImage::new(width, height, pixels)), width, height, bytes }
 }
 
 /// Reads the file a program names. The name is taken as the file it really
@@ -992,8 +1012,8 @@ mod tests {
         let step = graphics.receive(b"m=0;AP8A").unwrap();
         let image = step.image.unwrap().unwrap();
         assert_eq!((image.width, image.height), (2, 1));
-        // red and green, blue first
-        assert_eq!(image.render.as_bytes(0).unwrap(), [0, 0, 255, 255, 0, 255, 0, 255]);
+        // red and green, RGBA8
+        assert_eq!(image.render.as_bytes(), [255, 0, 0, 255, 0, 255, 0, 255]);
         assert_eq!(step.control.action, b'T');
     }
 

@@ -324,7 +324,7 @@ fn rows() -> Vec<Row> {
             Some("window"),
             "background_image",
             "Picture",
-            "A picture behind the text: Enter, then its file from / or ~/ (PNG, JPEG, WebP, SVG). r takes it away.",
+            "A picture behind the text: Enter, then its file from / or ~/ (PNG, JPEG, WebP, GIF, BMP). r takes it away.",
             Picture,
             |c| Value::Text(c.window.background_image.clone().unwrap_or_else(|| "none".into())),
         ),
@@ -761,8 +761,10 @@ impl Menu {
                     return self.say(format!("there is no file {text}"), false);
                 }
                 let kind = path.extension().and_then(|kind| kind.to_str()).map(str::to_ascii_lowercase);
-                if !kind.is_some_and(|kind| gpui::Img::extensions().contains(&kind.as_str())) {
-                    return self.say(format!("{text} isn't a picture lumen can show (PNG, JPEG, WebP, SVG…)"), false);
+                const EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+                if !kind.is_some_and(|kind| EXTS.contains(&kind.as_str())) {
+                    return self
+                        .say(format!("{text} isn't a picture lumen can show (PNG, JPEG, WebP, GIF, BMP)"), false);
                 }
                 toml_edit::value(text)
             },

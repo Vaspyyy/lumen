@@ -36,6 +36,7 @@ pub enum Target {
 
 impl Target {
     /// The file the link is about, if it is about one.
+    #[allow(dead_code)]
     pub fn path(&self) -> Option<&Path> {
         match self {
             Target::Copy(path) | Target::File(path) | Target::Place { path, .. } => Some(path),
@@ -312,7 +313,7 @@ fn uri_list(paths: &[PathBuf]) -> String {
 /// behind to hold the clipboard. `display` is the session lumen's windows
 /// are on, which a lumen started without one (the daemon) doesn't have in
 /// its own environment.
-pub fn copy_files(paths: &[PathBuf], display: Option<gpui::GraphicalEnvironment>) -> Result<(), String> {
+pub fn copy_files(paths: &[PathBuf], display: Option<crate::ui_types::GraphicalEnvironment>) -> Result<(), String> {
     let set = |name: &str| match &display {
         Some(display) => {
             let value = if name == "WAYLAND_DISPLAY" { &display.wayland_display } else { &display.x11_display };

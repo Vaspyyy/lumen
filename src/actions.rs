@@ -1,128 +1,220 @@
 //! Everything a key can be bound to, and the keys that are: lumen's own, and
 //! what `[keys]` in the config makes of them.
 
-use std::rc::Rc;
-
-use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, Modifiers, OperatingSystem, actions};
-
 use crate::config::{Binding, Config};
+use crate::ui_types::{Keystroke, Modifiers};
 
-actions!(
-    lumen,
-    [
-        Copy,
-        Paste,
-        ScrollPageUp,
-        ScrollPageDown,
-        ScrollLineUp,
-        ScrollLineDown,
-        ScrollTop,
-        ScrollBottom,
-        ZoomIn,
-        ZoomOut,
-        ZoomReset,
-        ToggleSearch,
-        PreviousCommand,
-        NextCommand,
-        CopyOutput,
-        NewTab,
-        CloseTab,
-        NextTab,
-        PreviousTab,
-        MoveTabLeft,
-        MoveTabRight,
-        SplitRight,
-        SplitDown,
-        ClosePane,
-        FocusLeft,
-        FocusRight,
-        FocusUp,
-        FocusDown,
-        ToggleZoomPane,
-        NewWindow,
-        OpenPulse,
-        Quit,
-    ]
-);
-
-/// Go to a tab by its place: 1 is the first, 9 the last.
-#[derive(Clone, PartialEq, Eq, Debug, gpui::Action)]
-#[action(namespace = lumen, no_json)]
-pub struct GoToTab(pub usize);
-
-/// Text for the program in the pane, as if it was typed: what `{ send = "..." }`
-/// in `[keys]` binds a key to.
-#[derive(Clone, PartialEq, Eq, Debug, gpui::Action)]
-#[action(namespace = lumen, no_json)]
-pub struct SendText(pub String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Copy,
+    Paste,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollLineUp,
+    ScrollLineDown,
+    ScrollTop,
+    ScrollBottom,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ToggleSearch,
+    PreviousCommand,
+    NextCommand,
+    CopyOutput,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    MoveTabLeft,
+    MoveTabRight,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    ToggleZoomPane,
+    NewWindow,
+    OpenPulse,
+    Quit,
+    /// Go to a tab by its place: 1 is the first, 9 the last.
+    GoToTab(usize),
+    /// Text for the program in the pane, as if typed (`{ send = "..." }`).
+    SendText(String),
+}
 
 /// Where a key bound to an action works.
-#[derive(Clone, Copy)]
-enum Scope {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
     /// Anywhere in a window.
     Window,
-    /// In a pane.
+    /// In a terminal pane.
     Pane,
-    /// In a pane whose shell marks its commands, outside a full-screen program:
-    /// a full-screen program has no commands on its screen, and these keys are its own there.
+    /// In a pane whose shell marks its commands, outside a full-screen program.
     Shell,
 }
 
 impl Scope {
-    fn context(self) -> Option<&'static str> {
+    #[inline]
+    fn matches(self, ctx: KeyContext) -> bool {
         match self {
-            Scope::Window => None,
-            Scope::Pane => Some("Terminal"),
-            Scope::Shell => Some("Terminal && marks && !alt_screen"),
+            Scope::Window => true,
+            Scope::Pane => ctx.terminal,
+            Scope::Shell => ctx.terminal && ctx.marks && !ctx.alt_screen,
         }
     }
 }
 
-type Make = fn() -> Box<dyn Action>;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyContext {
+    pub terminal: bool,
+    pub marks: bool,
+    pub alt_screen: bool,
+}
+
+/// Result of feeding one keystroke into [`KeyMap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatchResult {
+    /// Matched a complete binding.
+    Matched(Action),
+    /// Matches a prefix of a multi-key chord (`ctrl-k ctrl-c`); wait for the next key.
+    Pending,
+    /// No binding matches.
+    None,
+}
+
+struct Entry {
+    strokes: Vec<(Modifiers, String)>,
+    action: Action,
+    scope: Scope,
+}
+
+/// Compiled keybinding table built from defaults + user `[keys]` overrides.
+#[derive(Default)]
+pub struct KeyMap {
+    entries: Vec<Entry>,
+    pending: Vec<(Modifiers, String)>,
+}
+
+impl KeyMap {
+    pub fn from_config(config: &Config) -> Self {
+        let user = &config.keys.0;
+        let user_keys: Vec<Vec<(Modifiers, String)>> = user.iter().filter_map(|(keys, _)| parse(keys).ok()).collect();
+        let mut entries = Vec::with_capacity(DEFAULTS.len() + user.len());
+        for &(keys, name) in DEFAULTS {
+            let Ok(strokes) = parse(keys) else { continue };
+            if user_keys.iter().any(|u| overlap(u, &strokes)) {
+                continue;
+            }
+            if let Some((action, scope)) = lookup_named(name) {
+                entries.push(Entry { strokes, action, scope });
+            }
+        }
+        for (keys, binding) in user {
+            let Ok(strokes) = parse(keys) else { continue };
+            match binding {
+                Binding::Action(name) => {
+                    if let Some((action, scope)) = lookup_named(name) {
+                        entries.push(Entry { strokes, action, scope });
+                    }
+                },
+                Binding::Send(text) => {
+                    entries.push(Entry { strokes, action: Action::SendText(text.clone()), scope: Scope::Pane });
+                },
+                Binding::Unbound => {},
+            }
+        }
+        Self { entries, pending: Vec::new() }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    pub fn resolve(&mut self, stroke: &Keystroke, ctx: KeyContext) -> MatchResult {
+        let mut seq = self.pending.clone();
+        seq.push((stroke.modifiers, stroke.key.clone()));
+
+        // Check longer sequence first; fall back to just this key if a chord aborted.
+        let mut exact: Option<Action> = None;
+        let mut has_prefix = false;
+        for entry in &self.entries {
+            if !entry.scope.matches(ctx) {
+                continue;
+            }
+            if entry.strokes == seq {
+                exact = Some(entry.action.clone());
+            } else if entry.strokes.len() > seq.len() && entry.strokes[..seq.len()] == seq[..] {
+                has_prefix = true;
+            }
+        }
+        if has_prefix {
+            self.pending = seq;
+            return MatchResult::Pending;
+        }
+        if let Some(action) = exact {
+            self.pending.clear();
+            return MatchResult::Matched(action);
+        }
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            return self.resolve(stroke, ctx);
+        }
+        MatchResult::None
+    }
+}
+
+fn lookup_named(name: &str) -> Option<(Action, Scope)> {
+    NAMED.iter().find(|(known, ..)| *known == name).map(|&(_, make, scope)| (make(), scope))
+}
+
+type Make = fn() -> Action;
 
 /// The actions, by the names `[keys]` knows them by.
 static NAMED: &[(&str, Make, Scope)] = &[
-    ("copy", || Box::new(Copy), Scope::Pane),
-    ("paste", || Box::new(Paste), Scope::Pane),
-    ("scroll_page_up", || Box::new(ScrollPageUp), Scope::Pane),
-    ("scroll_page_down", || Box::new(ScrollPageDown), Scope::Pane),
-    ("scroll_line_up", || Box::new(ScrollLineUp), Scope::Pane),
-    ("scroll_line_down", || Box::new(ScrollLineDown), Scope::Pane),
-    ("scroll_top", || Box::new(ScrollTop), Scope::Pane),
-    ("scroll_bottom", || Box::new(ScrollBottom), Scope::Pane),
-    ("zoom_in", || Box::new(ZoomIn), Scope::Pane),
-    ("zoom_out", || Box::new(ZoomOut), Scope::Pane),
-    ("zoom_reset", || Box::new(ZoomReset), Scope::Pane),
-    ("search", || Box::new(ToggleSearch), Scope::Pane),
-    ("previous_command", || Box::new(PreviousCommand), Scope::Shell),
-    ("next_command", || Box::new(NextCommand), Scope::Shell),
-    ("copy_output", || Box::new(CopyOutput), Scope::Shell),
-    ("new_tab", || Box::new(NewTab), Scope::Window),
-    ("close_tab", || Box::new(CloseTab), Scope::Window),
-    ("next_tab", || Box::new(NextTab), Scope::Window),
-    ("previous_tab", || Box::new(PreviousTab), Scope::Window),
-    ("move_tab_left", || Box::new(MoveTabLeft), Scope::Window),
-    ("move_tab_right", || Box::new(MoveTabRight), Scope::Window),
-    ("tab_1", || Box::new(GoToTab(1)), Scope::Window),
-    ("tab_2", || Box::new(GoToTab(2)), Scope::Window),
-    ("tab_3", || Box::new(GoToTab(3)), Scope::Window),
-    ("tab_4", || Box::new(GoToTab(4)), Scope::Window),
-    ("tab_5", || Box::new(GoToTab(5)), Scope::Window),
-    ("tab_6", || Box::new(GoToTab(6)), Scope::Window),
-    ("tab_7", || Box::new(GoToTab(7)), Scope::Window),
-    ("tab_8", || Box::new(GoToTab(8)), Scope::Window),
-    ("last_tab", || Box::new(GoToTab(9)), Scope::Window),
-    ("split_right", || Box::new(SplitRight), Scope::Window),
-    ("split_down", || Box::new(SplitDown), Scope::Window),
-    ("close_pane", || Box::new(ClosePane), Scope::Window),
-    ("focus_left", || Box::new(FocusLeft), Scope::Window),
-    ("focus_right", || Box::new(FocusRight), Scope::Window),
-    ("focus_up", || Box::new(FocusUp), Scope::Window),
-    ("focus_down", || Box::new(FocusDown), Scope::Window),
-    ("zoom_pane", || Box::new(ToggleZoomPane), Scope::Window),
-    ("new_window", || Box::new(NewWindow), Scope::Window),
-    ("open_pulse", || Box::new(OpenPulse), Scope::Window),
-    ("quit", || Box::new(Quit), Scope::Window),
+    ("copy", || Action::Copy, Scope::Pane),
+    ("paste", || Action::Paste, Scope::Pane),
+    ("scroll_page_up", || Action::ScrollPageUp, Scope::Pane),
+    ("scroll_page_down", || Action::ScrollPageDown, Scope::Pane),
+    ("scroll_line_up", || Action::ScrollLineUp, Scope::Pane),
+    ("scroll_line_down", || Action::ScrollLineDown, Scope::Pane),
+    ("scroll_top", || Action::ScrollTop, Scope::Pane),
+    ("scroll_bottom", || Action::ScrollBottom, Scope::Pane),
+    ("zoom_in", || Action::ZoomIn, Scope::Pane),
+    ("zoom_out", || Action::ZoomOut, Scope::Pane),
+    ("zoom_reset", || Action::ZoomReset, Scope::Pane),
+    ("search", || Action::ToggleSearch, Scope::Pane),
+    ("previous_command", || Action::PreviousCommand, Scope::Shell),
+    ("next_command", || Action::NextCommand, Scope::Shell),
+    ("copy_output", || Action::CopyOutput, Scope::Shell),
+    ("new_tab", || Action::NewTab, Scope::Window),
+    ("close_tab", || Action::CloseTab, Scope::Window),
+    ("next_tab", || Action::NextTab, Scope::Window),
+    ("previous_tab", || Action::PreviousTab, Scope::Window),
+    ("move_tab_left", || Action::MoveTabLeft, Scope::Window),
+    ("move_tab_right", || Action::MoveTabRight, Scope::Window),
+    ("tab_1", || Action::GoToTab(1), Scope::Window),
+    ("tab_2", || Action::GoToTab(2), Scope::Window),
+    ("tab_3", || Action::GoToTab(3), Scope::Window),
+    ("tab_4", || Action::GoToTab(4), Scope::Window),
+    ("tab_5", || Action::GoToTab(5), Scope::Window),
+    ("tab_6", || Action::GoToTab(6), Scope::Window),
+    ("tab_7", || Action::GoToTab(7), Scope::Window),
+    ("tab_8", || Action::GoToTab(8), Scope::Window),
+    ("last_tab", || Action::GoToTab(9), Scope::Window),
+    ("split_right", || Action::SplitRight, Scope::Window),
+    ("split_down", || Action::SplitDown, Scope::Window),
+    ("close_pane", || Action::ClosePane, Scope::Window),
+    ("focus_left", || Action::FocusLeft, Scope::Window),
+    ("focus_right", || Action::FocusRight, Scope::Window),
+    ("focus_up", || Action::FocusUp, Scope::Window),
+    ("focus_down", || Action::FocusDown, Scope::Window),
+    ("zoom_pane", || Action::ToggleZoomPane, Scope::Window),
+    ("new_window", || Action::NewWindow, Scope::Window),
+    ("open_pulse", || Action::OpenPulse, Scope::Window),
+    ("quit", || Action::Quit, Scope::Window),
 ];
 
 /// lumen's own keys, and the actions they are bound to.
@@ -170,8 +262,6 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("alt-9", "last_tab"),
 ];
 
-/// The keys GPUI names by a word, as it names them. Any other key is the
-/// one character it types.
 const KEY_NAMES: &[&str] = &[
     "enter",
     "tab",
@@ -195,8 +285,7 @@ const KEY_NAMES: &[&str] = &[
     "forward",
 ];
 
-/// The action of this name, as the config can keep it: its name for as long
-/// as lumen runs.
+/// The action of this name, as the config can keep it.
 pub fn named(name: &str) -> Option<&'static str> {
     NAMED.iter().find(|(known, ..)| *known == name).map(|(known, ..)| *known)
 }
@@ -206,9 +295,8 @@ pub fn named(name: &str) -> Option<&'static str> {
 pub fn parse(keys: &str) -> Result<Vec<(Modifiers, String)>, String> {
     let mut strokes = Vec::new();
     for part in keys.split_whitespace() {
-        let stroke = Keystroke::parse_with_os(part, OperatingSystem::Linux)
+        let stroke = Keystroke::parse(part)
             .map_err(|_| format!("keys: {keys:?} is not a key (write them as \"ctrl-shift-t\")"))?;
-        // GPUI knows an fn modifier, which no key on Linux comes with
         if stroke.modifiers.function {
             return Err(format!("keys: lumen can't see the fn key, in {keys:?}"));
         }
@@ -225,53 +313,14 @@ pub fn parse(keys: &str) -> Result<Vec<(Modifiers, String)>, String> {
     Ok(strokes)
 }
 
-/// Whether a key in `[keys]` is one lumen can bind.
 #[cfg(test)]
 fn check_keys(keys: &str) -> Result<(), String> {
     parse(keys).map(|_| ())
 }
 
-/// Whether one binding's keys begin with the other's. GPUI waits after a key
-/// that begins a longer binding, to see whether the rest follows: a key of
-/// lumen's that begins a binding of the config's, or the other way round,
-/// would hold up the shorter one, and is left out.
 fn overlap(a: &[(Modifiers, String)], b: &[(Modifiers, String)]) -> bool {
     let shorter = a.len().min(b.len());
     a[..shorter] == b[..shorter]
-}
-
-/// Puts the keys in place: lumen's own, without those the config names, and
-/// the config's. Called again when the config file is saved.
-pub fn bind(cx: &mut App) {
-    let user = cx.global::<Config>().keys.0.clone();
-    let user_keys: Vec<Vec<(Modifiers, String)>> = user.iter().filter_map(|(keys, _)| parse(keys).ok()).collect();
-    let action = |name: &str| NAMED.iter().find(|(known, ..)| *known == name).map(|&(_, make, scope)| (make(), scope));
-    let mut bindings = Vec::new();
-    let mut add = |keys: &str, action: Box<dyn Action>, scope: Scope, cx: &App| {
-        let context = scope.context().and_then(|context| KeyBindingContextPredicate::parse(context).ok()).map(Rc::new);
-        if let Ok(binding) = KeyBinding::load(keys, action, context, false, None, cx) {
-            bindings.push(binding);
-        }
-    };
-    for &(keys, name) in DEFAULTS {
-        let taken = parse(keys).is_ok_and(|strokes| user_keys.iter().any(|user| overlap(user, &strokes)));
-        if let (false, Some((action, scope))) = (taken, action(name)) {
-            add(keys, action, scope, cx);
-        }
-    }
-    for (keys, binding) in &user {
-        match binding {
-            Binding::Action(name) => {
-                if let Some((action, scope)) = action(name) {
-                    add(keys, action, scope, cx);
-                }
-            },
-            Binding::Send(text) => add(keys, Box::new(SendText(text.clone())), Scope::Pane, cx),
-            Binding::Unbound => {},
-        }
-    }
-    cx.clear_key_bindings();
-    cx.bind_keys(bindings);
 }
 
 #[cfg(test)]

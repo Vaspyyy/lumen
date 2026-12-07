@@ -1,43 +1,29 @@
-//! What the machine is busy with, as pulse tells it.
+//! In-process Linux `/proc` telemetry replacing the external Go `pulse watch --json` child process.
 //!
-//! pulse is a program of its own. Where it is installed, lumen runs
-//! `pulse watch --json` and reads a line every few seconds: whether the
-//! machine is busy, and what each pane's shell and everything it started
-//! use. Which shells to look at, lumen says by writing their process ids to
-//! pulse's input, so one pulse serves every window.
-//!
-//! Without pulse none of this is shown, and nothing else is missing.
+//! Samples `/proc/stat`, `/proc/meminfo`, and each tracked shell's descendant process tree
+//! strictly when a window shows a tab bar or runs a tracked command — zero background daemon,
+//! zero idle threads, zero wakeups when unneeded. `OpenPulse` still launches `pulse` if installed.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
-use futures::channel::mpsc::unbounded;
-use gpui::{App, AppContext, Context, Entity, EntityId, Global, Subscription, Task};
 use serde::Deserialize;
 
 use crate::config::Config;
+use crate::platform::WindowId;
 
 /// What a shell and everything it started use.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Use {
     pub pid: u32,
-    /// There is no such process any more.
     pub gone: bool,
-    /// CPUs' worth of work.
     pub cores: f32,
-    /// Bytes.
     pub memory: u64,
     pub processes: u32,
-    /// The heaviest thing the shell started, with all below it: what the pane runs.
     pub job: Option<String>,
-    /// For several panes taken together: the work of the pane the job is from.
     #[serde(skip)]
     most: f32,
 }
@@ -55,17 +41,14 @@ impl Use {
         self
     }
 
-    /// Something works here, or holds memory worth a look.
     pub fn notable(&self) -> bool {
         self.cores >= 0.2 || self.memory >= 1 << 30
     }
 
-    /// The work and the memory: `5.6 cores · 4.1 GB`.
     pub fn work(&self) -> String {
         format!("{} · {}", cores(self.cores), bytes(self.memory))
     }
 
-    /// In a few words: `cargo build · 5.6 cores · 4.1 GB`.
     pub fn describe(&self) -> String {
         match &self.job {
             Some(job) => format!("{job} · {}", self.work()),
@@ -88,17 +71,13 @@ pub struct Memory {
     pub total: u64,
 }
 
-/// One line of `pulse watch --json`. pulse may add fields: what lumen
-/// doesn't know, it leaves alone.
+/// One machine + per-shell telemetry snapshot.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Reading {
-    /// The version of the format: 1.
     pub v: u32,
-    /// Too much is going on for a measurement to mean anything.
     pub busy: bool,
     pub reasons: Vec<String>,
-    /// The verdict in one line, as pulse words it.
     pub line: String,
     pub cpu: Cpu,
     pub mem: Memory,
@@ -106,14 +85,12 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// What a line of pulse's output says. None for anything else: another
-    /// program by the same name, or a format lumen doesn't know.
+    #[allow(dead_code)]
     pub fn parse(line: &str) -> Option<Reading> {
         let reading: Reading = serde_json::from_str(line).ok()?;
         (reading.v == 1 && reading.cpu.of > 0).then_some(reading)
     }
 
-    /// The machine as a whole: `cpu 8.0 of 16 cores · memory 24.0 of 62.0 GB`.
     pub fn machine(&self) -> String {
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         format!(
@@ -126,12 +103,10 @@ impl Reading {
     }
 }
 
-/// CPUs' worth of work, as pulse words it.
 pub fn cores(cores: f32) -> String {
     if (cores * 10.).round() == 10. { "1.0 core".to_string() } else { format!("{cores:.1} cores") }
 }
 
-/// A size, as pulse words it: `300 MB`, `4.1 GB`.
 pub fn bytes(bytes: u64) -> String {
     const GB: u64 = 1 << 30;
     if bytes >= GB {
@@ -141,15 +116,8 @@ pub fn bytes(bytes: u64) -> String {
     }
 }
 
-/// Where pulse is: in a folder of `path` (the `PATH` lumen was started
-/// with), or where `go install` and install scripts put a program. A lumen
-/// started from the desktop's menu may not have been told of those folders,
-/// though every shell in it has.
-///
-/// A folder that is not named from the root is passed over: an empty entry
-/// in `PATH` means the folder lumen happens to be started in, and a file
-/// called pulse there is not the user's program.
-fn find(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+/// Locates the `pulse` executable for `OpenPulse` without running a daemon.
+pub fn find(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> {
     let named: Vec<PathBuf> = path.map(|path| std::env::split_paths(path).collect()).unwrap_or_default();
     let usual = home.into_iter().flat_map(|home| [home.join("go/bin"), home.join(".local/bin")]);
     named.into_iter().chain(usual).filter(|folder| folder.is_absolute()).map(|folder| folder.join("pulse")).find(
@@ -157,433 +125,425 @@ fn find(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<PathBuf> 
     )
 }
 
-/// The line that tells pulse which processes to report on from now on.
-fn asking(pids: &[u32]) -> String {
-    let mut line = "pids".to_string();
-    for pid in pids {
-        line.push(' ');
-        line.push_str(&pid.to_string());
-    }
-    line.push('\n');
-    line
+#[derive(Clone, Copy, Default)]
+struct SysCpuSample {
+    busy_ticks: u64,
+    total_ticks: u64,
 }
 
-/// The longest line that is read. A reading is a few thousand bytes: what
-/// goes on and on without a line's end is not pulse, and is not kept.
-const LONGEST: u64 = 1 << 20;
-
-/// The next line of `output`, without its end, reusing `line` to avoid per-reading allocations.
-fn next_line_into(output: &mut impl BufRead, longest: u64, line: &mut Vec<u8>) -> Option<Option<String>> {
-    line.clear();
-    let read = output.by_ref().take(longest).read_until(b'\n', line).ok()?;
-    if line.last() != Some(&b'\n') {
-        return (read as u64 >= longest).then_some(None);
-    }
-    Some(Some(String::from_utf8_lossy(line).trim_end_matches(['\n', '\r']).to_string()))
-}
-
-#[cfg(test)]
-fn next_line(output: &mut impl BufRead, longest: u64) -> Option<Option<String>> {
-    let mut line = Vec::new();
-    next_line_into(output, longest, &mut line)
-}
-
-/// Makes writing to pulse's input fail where it would wait. A pulse that
-/// has stopped reading must not stop lumen with it.
-fn never_wait(input: &ChildStdin) {
-    let fd = input.as_raw_fd();
-    // SAFETY: `fd` is open for as long as `input` is borrowed, and these calls only change its flags.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-}
-
-/// How long pulse may say nothing before it is taken for stuck, where it
-/// is asked for a reading every `every` seconds.
-fn patience(every: u32) -> Duration {
-    Duration::from_secs(u64::from(every) * 3 + 5)
-}
-
-/// A pulse that is running, and its input.
-struct Watch {
-    child: Child,
-    input: ChildStdin,
-    /// What it is still to be told: what its input would not take at once.
-    unsent: Vec<u8>,
-    /// When it last said something, or was started.
-    heard: Instant,
-    _lines: Task<()>,
-    _stuck: Task<()>,
-}
-
-impl Watch {
-    /// Tells pulse what is waiting, as far as its input takes it now. The
-    /// rest is told later, from where this stopped: a line is never told
-    /// in part and then again from its start.
-    fn tell(&mut self, more: &str) {
-        self.unsent.extend_from_slice(more.as_bytes());
-        self.unsent = send(&mut self.input, std::mem::take(&mut self.unsent));
-    }
-}
-
-/// Writes `bytes` to `input` as far as that goes without waiting, and gives
-/// back what is left.
-fn send(input: &mut impl Write, mut bytes: Vec<u8>) -> Vec<u8> {
-    while !bytes.is_empty() {
-        match input.write(&bytes) {
-            Ok(0) => break,
-            Ok(sent) => drop(bytes.drain(..sent)),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
-            // It would wait: pulse is not reading now. Or pulse is gone, and its
-            // output ending says so.
-            Err(_) => break,
-        }
-    }
-    bytes
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// How long until pulse is looked for again where it was not found: it may
-/// have been installed since.
-const LOOK_AGAIN: Duration = Duration::from_secs(30);
-
-/// After this many starts that led to nothing, pulse is left alone.
-const TRIES: u32 = 3;
-/// The wait before pulse is started again after it ended.
-const AGAIN: Duration = Duration::from_secs(20);
-/// How long pulse waits for lumen's first frame: a window that isn't shown gets none.
-const FIRST_FRAME: Duration = Duration::from_secs(1);
-
-/// The one pulse of this lumen, and what it said last.
+/// In-process `/proc` monitor owned directly by the main loop.
 pub struct Monitor {
+    enabled: bool,
+    every: Duration,
+    ready: bool,
+    ready_at: Option<Instant>,
+    next_sample: Option<Instant>,
     reading: Option<Reading>,
     uses: HashMap<u32, Use>,
-    /// The shells each window wants to know about.
-    wanted: HashMap<EntityId, Vec<u32>>,
-    /// What pulse was last asked about.
-    asked: Vec<u32>,
-    /// The program, where it was found.
-    program: Option<PathBuf>,
-    watch: Option<Watch>,
-    /// Starts in a row that ended without a reading.
-    failed: u32,
-    again: Option<Task<()>>,
-    /// What the config said about pulse when this last looked.
-    config: Option<crate::config::Pulse>,
-    /// Whether pulse may start: once lumen has shown its first frame. Started next to
-    /// it, pulse (and its first look at the GPU) made that frame late.
-    ready: bool,
-    /// Per-window flag: true when the window shows the tab bar or has a running tracked command.
-    needed: HashMap<EntityId, bool>,
-    /// Delayed shutdown when every window stops needing pulse so short commands don't churn spawns.
-    idle_stop: Option<Task<()>>,
-    _config: Subscription,
-}
-
-/// Where the monitor is found.
-pub struct Pulse(pub Entity<Monitor>);
-
-impl Global for Pulse {}
-
-/// Gets pulse ready, if the config wants it and it is there. It starts with
-/// [`begin_after_first_frame`].
-pub fn init(cx: &mut App) {
-    let monitor = cx.new(|cx| {
-        let mut monitor = Monitor {
-            reading: None,
-            uses: HashMap::new(),
-            wanted: HashMap::new(),
-            asked: Vec::new(),
-            program: None,
-            watch: None,
-            failed: 0,
-            again: None,
-            config: None,
-            ready: false,
-            needed: HashMap::new(),
-            idle_stop: None,
-            _config: cx.observe_global::<Config>(Monitor::config_changed),
-        };
-        monitor.config_changed(cx);
-        monitor
-    });
-    cx.set_global(Pulse(monitor));
-}
-
-/// Starts pulse once the first window has shown a frame, or a moment later for a
-/// window that isn't shown.
-pub fn begin_after_first_frame(cx: &mut App) {
-    if let Some(window) = cx.windows().first().copied() {
-        let _ = window.update(cx, |_, window, _| {
-            // a next-frame callback runs before that frame is drawn: the one it adds runs after
-            window.on_next_frame(|window, _| window.on_next_frame(|_, cx| begin(cx)));
-        });
-    }
-    cx.spawn(async |cx| {
-        cx.background_executor().timer(FIRST_FRAME).await;
-        cx.update(begin);
-    })
-    .detach();
-}
-
-/// Stops pulse until the next window's first frame: the daemon's last window has closed,
-/// and a lumen that waits looks at nothing.
-pub fn pause(cx: &mut App) {
-    let Some(Pulse(monitor)) = cx.try_global::<Pulse>() else { return };
-    monitor.clone().update(cx, |monitor, cx| {
-        monitor.ready = false;
-        monitor.failed = 0;
-        monitor.again = None;
-        monitor.idle_stop = None;
-        monitor.watch = None;
-        monitor.reading = None;
-        monitor.uses.clear();
-        cx.notify();
-    });
-}
-
-/// Lets pulse start, the first time it is called, while a window is open: a window that
-/// closed again within [`FIRST_FRAME`] leaves a daemon with none.
-fn begin(cx: &mut App) {
-    if cx.windows().is_empty() {
-        return;
-    }
-    let Some(Pulse(monitor)) = cx.try_global::<Pulse>() else { return };
-    monitor.clone().update(cx, |monitor, cx| {
-        if !monitor.ready {
-            monitor.ready = true;
-            if monitor.enabled() && monitor.any_needed() {
-                monitor.start(cx);
-            }
-        }
-    });
+    wanted: HashMap<WindowId, Vec<u32>>,
+    needed: HashMap<WindowId, bool>,
+    prev_sys: Option<(Instant, SysCpuSample)>,
+    prev_proc: HashMap<u32, u64>,
+    cpu_count: u32,
+    ticks_per_sec: f64,
+    page_size: u64,
 }
 
 impl Monitor {
-    /// What pulse said last, if it runs.
+    pub fn new(config: &Config) -> Self {
+        let cpu_count = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+        // SAFETY: `sysconf` queries immutable POSIX kernel constants.
+        let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        Self {
+            enabled: config.pulse.enabled,
+            every: Duration::from_secs(u64::from(config.pulse.every.max(1))),
+            ready: false,
+            ready_at: None,
+            next_sample: None,
+            reading: None,
+            uses: HashMap::new(),
+            wanted: HashMap::new(),
+            needed: HashMap::new(),
+            prev_sys: None,
+            prev_proc: HashMap::new(),
+            cpu_count,
+            ticks_per_sec,
+            page_size,
+        }
+    }
+
+    pub fn configure(&mut self, config: &Config) {
+        let every = Duration::from_secs(u64::from(config.pulse.every.max(1)));
+        if self.enabled == config.pulse.enabled && self.every == every {
+            return;
+        }
+        self.enabled = config.pulse.enabled;
+        self.every = every;
+        if !self.enabled {
+            self.reading = None;
+            self.uses.clear();
+            self.next_sample = None;
+        } else if self.ready && self.any_needed() {
+            self.next_sample = Some(Instant::now() + self.every);
+        }
+    }
+
+    pub fn arm_after_first_frame(&mut self) {
+        if !self.ready && self.ready_at.is_none() {
+            // Defer first `/proc` walk past initial startup & first paint.
+            self.ready_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.ready = false;
+        self.ready_at = None;
+        self.next_sample = None;
+        self.reading = None;
+        self.uses.clear();
+        self.prev_sys = None;
+        self.prev_proc.clear();
+    }
+
+    pub fn sync_window(&mut self, window: WindowId, pids: Vec<u32>, needed: bool) {
+        self.wanted.insert(window, pids);
+        self.needed.insert(window, needed);
+        if self.enabled && self.ready && self.any_needed() {
+            self.next_sample.get_or_insert_with(|| Instant::now() + self.every);
+        } else if !self.any_needed() {
+            self.next_sample = None;
+            self.reading = None;
+            self.uses.clear();
+            self.prev_sys = None;
+            self.prev_proc.clear();
+        }
+    }
+
+    pub fn forget(&mut self, window: WindowId) {
+        self.wanted.remove(&window);
+        self.needed.remove(&window);
+        if !self.any_needed() {
+            self.next_sample = None;
+            self.reading = None;
+            self.uses.clear();
+            self.prev_sys = None;
+            self.prev_proc.clear();
+        }
+    }
+
+    #[inline]
+    fn any_needed(&self) -> bool {
+        self.needed.values().any(|&v| v)
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.enabled || !self.any_needed() {
+            return None;
+        }
+        if !self.ready {
+            return self.ready_at;
+        }
+        self.next_sample
+    }
+
+    /// Runs a sample if due. Returns `true` when `reading` changed so windows can repaint.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if !self.enabled || !self.any_needed() {
+            return false;
+        }
+        if !self.ready {
+            if self.ready_at.is_some_and(|at| now >= at) {
+                self.ready = true;
+                self.ready_at = None;
+                // Take baseline tick counters silently without painting yet.
+                self.prev_sys = read_sys_cpu().map(|s| (now, s));
+                self.next_sample = Some(now + self.every);
+            }
+            return false;
+        }
+        if self.next_sample.is_none_or(|at| now < at) {
+            return false;
+        }
+        self.next_sample = Some(now + self.every);
+        self.sample(now);
+        true
+    }
+
     pub fn reading(&self) -> Option<&Reading> {
         self.reading.as_ref()
     }
 
-    /// Resolves the `pulse` executable even before the background watcher has started.
-    pub fn resolve_program(&self) -> Option<PathBuf> {
-        self.program.clone().or_else(|| find(std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref()))
-    }
-
-    /// What a shell and everything it started use, as of the last reading.
     pub fn of(&self, pid: u32) -> Option<&Use> {
-        self.uses.get(&pid).filter(|found| !found.gone)
+        self.uses.get(&pid).filter(|u| !u.gone)
     }
 
-    /// A window says which shells it has, and whether any visible UI or running command needs pulse.
-    pub fn sync_window(&mut self, window: EntityId, pids: Vec<u32>, needed: bool, cx: &mut Context<Self>) {
-        self.wanted.insert(window, pids);
-        self.needed.insert(window, needed);
-        self.ask();
-        self.sync_running(cx);
+    pub fn resolve_program(&self) -> Option<PathBuf> {
+        find(std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref())
     }
 
-    /// A window is gone.
-    pub fn forget(&mut self, window: EntityId, cx: &mut Context<Self>) {
-        self.wanted.remove(&window);
-        self.needed.remove(&window);
-        self.ask();
-        self.sync_running(cx);
-    }
+    fn sample(&mut self, now: Instant) {
+        let sys_now = read_sys_cpu().unwrap_or_default();
+        let (elapsed_s, sys_cores) = match self.prev_sys.replace((now, sys_now)) {
+            Some((prev_t, prev_s)) => {
+                let dt = now.duration_since(prev_t).as_secs_f64().max(0.1);
+                let dt_total = sys_now.total_ticks.saturating_sub(prev_s.total_ticks);
+                let dt_busy = sys_now.busy_ticks.saturating_sub(prev_s.busy_ticks);
+                let c = if dt_total > 0 { (dt_busy as f64 / dt_total as f64) * f64::from(self.cpu_count) } else { 0.0 };
+                (dt, c as f32)
+            },
+            None => (self.every.as_secs_f64(), 0.0),
+        };
+        let (mem_used, mem_total) = read_meminfo();
 
-    fn any_needed(&self) -> bool {
-        self.needed.values().any(|&needed| needed)
-    }
+        let mut roots: Vec<u32> = self.wanted.values().flatten().copied().collect();
+        roots.sort_unstable();
+        roots.dedup();
 
-    fn sync_running(&mut self, cx: &mut Context<Self>) {
-        if self.any_needed() {
-            self.idle_stop = None;
-            if self.ready && self.enabled() && self.watch.is_none() && self.again.is_none() && self.failed < TRIES {
-                self.start(cx);
-            }
-        } else if self.watch.is_some() && self.idle_stop.is_none() {
-            self.idle_stop = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(30)).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.idle_stop = None;
-                    if !this.any_needed() {
-                        this.watch = None;
-                        this.again = None;
-                        this.reading = None;
-                        this.uses.clear();
-                        cx.notify();
+        let mut uses = HashMap::with_capacity(roots.len());
+        let mut pids_out = Vec::with_capacity(roots.len());
+        let mut next_proc = HashMap::new();
+
+        if !roots.is_empty() {
+            let (procs, children) = scan_proc_trees(&roots, self.page_size);
+            for &root in &roots {
+                let Some(root_info) = procs.get(&root) else {
+                    let u = Use { pid: root, gone: true, ..Use::default() };
+                    pids_out.push(u.clone());
+                    uses.insert(root, u);
+                    continue;
+                };
+                let mut stack = vec![root];
+                let mut total_cores = 0.0f32;
+                let mut total_mem = 0u64;
+                let mut count = 0u32;
+                let mut best_child: Option<(f32, u64, String)> = None;
+                let _ = root_info;
+
+                while let Some(p) = stack.pop() {
+                    if let Some(info) = procs.get(&p) {
+                        count += 1;
+                        total_mem = total_mem.saturating_add(info.rss_bytes);
+                        let ticks = info.cpu_ticks;
+                        next_proc.insert(p, ticks);
+                        let p_cores = self
+                            .prev_proc
+                            .get(&p)
+                            .map(|&prev| {
+                                let delta = ticks.saturating_sub(prev) as f64;
+                                (delta / self.ticks_per_sec / elapsed_s) as f32
+                            })
+                            .unwrap_or(0.0);
+                        total_cores += p_cores;
+                        if p != root {
+                            let replace = best_child.as_ref().is_none_or(|(bc, bm, _)| {
+                                p_cores > *bc + 0.01 || ((p_cores - *bc).abs() <= 0.01 && info.rss_bytes > *bm)
+                            });
+                            if replace {
+                                best_child = Some((p_cores, info.rss_bytes, info.comm.clone()));
+                            }
+                        }
                     }
-                });
-            }));
-        }
-    }
-
-    fn ask(&mut self) {
-        let mut pids: Vec<u32> = self.wanted.values().flatten().copied().collect();
-        pids.sort_unstable();
-        pids.dedup();
-        if pids == self.asked {
-            return;
-        }
-        if let Some(watch) = &mut self.watch {
-            watch.tell(&asking(&pids));
-        }
-        self.asked = pids;
-    }
-
-    fn enabled(&self) -> bool {
-        self.config.as_ref().is_some_and(|config| config.enabled)
-    }
-
-    fn config_changed(&mut self, cx: &mut Context<Self>) {
-        let config = cx.global::<Config>().pulse.clone();
-        if self.config.as_ref() == Some(&config) {
-            return;
-        }
-        // it is started anew: with another wait between its readings, or not at all
-        self.config = Some(config);
-        self.failed = 0;
-        self.again = None;
-        self.idle_stop = None;
-        self.watch = None;
-        self.reading = None;
-        self.uses.clear();
-        if self.enabled() && self.ready && self.any_needed() {
-            self.start(cx);
-        }
-        cx.notify();
-    }
-
-    fn start(&mut self, cx: &mut Context<Self>) {
-        let every = self.config.as_ref().map_or(3, |config| config.every);
-        self.program = find(std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref());
-        let Some(program) = &self.program else {
-            // No pulse on this machine: nothing to show, and nothing to say about it.
-            // It may be installed while lumen runs, so it is looked for again later.
-            self.again = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(LOOK_AGAIN).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.enabled() && this.any_needed() && this.watch.is_none() {
-                        this.start(cx);
+                    if let Some(kids) = children.get(&p) {
+                        stack.extend(kids.iter().copied());
                     }
-                });
-            }));
-            return;
-        };
-        let spawned = Command::new(program)
-            .args(["watch", "--json", "--every", &every.to_string()])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        // a pulse that can't be started is not asked again
-        let Ok(mut child) = spawned else {
-            self.failed = TRIES;
-            return;
-        };
-        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        };
-        never_wait(&input);
-        let (tx, mut rx) = unbounded();
-        std::thread::spawn(move || {
-            let mut output = BufReader::new(output);
-            let mut buf = Vec::new();
-            while let Some(line) = next_line_into(&mut output, LONGEST, &mut buf) {
-                let too_long = line.is_none();
-                // after a line that is too long, nothing more is read
-                if tx.unbounded_send(line).is_err() || too_long {
-                    break;
                 }
+                let u = Use {
+                    pid: root,
+                    gone: false,
+                    cores: total_cores,
+                    memory: total_mem,
+                    processes: count,
+                    job: best_child.map(|(_, _, name)| name),
+                    most: total_cores,
+                };
+                pids_out.push(u.clone());
+                uses.insert(root, u);
             }
-        });
-        let lines = cx.spawn(async move |this, cx| {
-            while let Some(line) = rx.next().await {
-                if this.update(cx, |this, cx| this.take(line.as_deref(), cx)).is_err() {
-                    return;
-                }
-            }
-            let _ = this.update(cx, |this, cx| this.ended(cx));
-        });
-        // A pulse that is still there and says nothing would leave its last reading on
-        // show for good: its silence ends it like its output ending does.
-        let patience = patience(every);
-        let stuck = cx.spawn(async move |this, cx| {
-            let mut wait = patience;
-            loop {
-                cx.background_executor().timer(wait).await;
-                let left = this
-                    .update(cx, |this, _| this.watch.as_ref().map(|watch| patience.checked_sub(watch.heard.elapsed())));
-                match left {
-                    Ok(Some(Some(left))) => wait = left.max(Duration::from_millis(100)),
-                    Ok(Some(None)) => {
-                        let _ = this.update(cx, |this, cx| this.ended(cx));
-                        return;
-                    },
-                    _ => return,
-                }
-            }
-        });
-        let mut watch = Watch { child, input, unsent: Vec::new(), heard: Instant::now(), _lines: lines, _stuck: stuck };
-        watch.tell(&asking(&self.asked));
-        self.watch = Some(watch);
-    }
-
-    /// A line pulse printed, or None for one that was too long to read.
-    fn take(&mut self, line: Option<&str>, cx: &mut Context<Self>) {
-        // a line that was on its way when pulse was let go says nothing any more
-        let Some(watch) = &mut self.watch else {
-            return;
-        };
-        let Some(reading) = line.and_then(Reading::parse) else {
-            // not the pulse lumen knows: it is not asked again
-            self.failed = TRIES;
-            self.watch = None;
-            self.reading = None;
-            self.uses.clear();
-            cx.notify();
-            return;
-        };
-        watch.heard = Instant::now();
-        // what its input would not take when the panes changed
-        watch.tell("");
-        self.failed = 0;
-        self.uses = reading.pids.iter().map(|found| (found.pid, found.clone())).collect();
-        self.reading = Some(reading);
-        cx.notify();
-    }
-
-    /// pulse's output ended, or it has said nothing for too long: it is let go.
-    fn ended(&mut self, cx: &mut Context<Self>) {
-        if self.watch.take().is_none() {
-            return;
         }
-        self.reading = None;
-        self.uses.clear();
-        self.failed += 1;
-        if self.enabled() && self.failed < TRIES {
-            self.again = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(AGAIN).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.enabled() && this.any_needed() && this.watch.is_none() {
-                        this.start(cx);
+
+        self.prev_proc = next_proc;
+        let mem_frac = if mem_total > 0 { mem_used as f32 / mem_total as f32 } else { 0.0 };
+        let busy = sys_cores >= (self.cpu_count as f32 * 0.5).max(1.5) || mem_frac >= 0.88;
+        let mut reasons = Vec::new();
+        if sys_cores >= (self.cpu_count as f32 * 0.5).max(1.5) {
+            reasons.push(format!("cpu {:.1} of {} cores", sys_cores, self.cpu_count));
+        }
+        if mem_frac >= 0.88 {
+            reasons.push(format!("memory {:.0}% used", mem_frac * 100.0));
+        }
+        let line = if busy {
+            format!("busy: {}", reasons.join(", "))
+        } else {
+            format!("quiet: cpu {:.1} of {} cores", sys_cores, self.cpu_count)
+        };
+        self.uses = uses;
+        self.reading = Some(Reading {
+            v: 1,
+            busy,
+            reasons,
+            line,
+            cpu: Cpu { cores: sys_cores, of: self.cpu_count },
+            mem: Memory { used: mem_used, total: mem_total },
+            pids: pids_out,
+        });
+    }
+}
+
+struct ProcEntry {
+    ppid: u32,
+    comm: String,
+    cpu_ticks: u64,
+    rss_bytes: u64,
+}
+
+fn read_sys_cpu() -> Option<SysCpuSample> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?.strip_prefix("cpu ")?;
+    let mut vals = line.split_whitespace().filter_map(|s| s.parse::<u64>().ok());
+    let user = vals.next().unwrap_or(0);
+    let nice = vals.next().unwrap_or(0);
+    let sys = vals.next().unwrap_or(0);
+    let idle = vals.next().unwrap_or(0);
+    let iowait = vals.next().unwrap_or(0);
+    let irq = vals.next().unwrap_or(0);
+    let softirq = vals.next().unwrap_or(0);
+    let steal = vals.next().unwrap_or(0);
+    let busy = user + nice + sys + irq + softirq + steal;
+    let total = busy + idle + iowait;
+    Some(SysCpuSample { busy_ticks: busy, total_ticks: total })
+}
+
+fn read_meminfo() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+        if total_kb > 0 && avail_kb > 0 {
+            break;
+        }
+    }
+    (total_kb.saturating_sub(avail_kb) * 1024, total_kb * 1024)
+}
+
+fn read_proc_entry(pid: u32, page_size: u64, path: &mut String) -> Option<ProcEntry> {
+    use std::fmt::Write;
+    path.clear();
+    let _ = write!(path, "/proc/{pid}/stat");
+    let stat = std::fs::read_to_string(&*path).ok()?;
+    let (lp, rp) = (stat.find('(')?, stat.rfind(')')?);
+    if rp <= lp || rp + 2 >= stat.len() {
+        return None;
+    }
+    let comm = stat[lp + 1..rp].to_string();
+    let mut fields = stat[rp + 2..].split_whitespace();
+    // Field 0 after ')' is state; 1 = ppid; 11 = utime; 12 = stime; 21 = rss (pages).
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().unwrap_or(0);
+    let utime = fields.nth(9)?.parse::<u64>().unwrap_or(0);
+    let stime = fields.next()?.parse::<u64>().unwrap_or(0);
+    let rss_pages = fields.nth(8)?.parse::<u64>().unwrap_or(0);
+    Some(ProcEntry {
+        ppid,
+        comm,
+        cpu_ticks: utime.saturating_add(stime),
+        rss_bytes: rss_pages.saturating_mul(page_size),
+    })
+}
+
+/// Walks only the tracked shell subtrees via `/proc/<pid>/task/*/children` (Linux `CONFIG_PROC_CHILDREN`),
+/// falling back to a full `/proc` scan only if the kernel does not expose `children` files.
+fn scan_proc_trees(roots: &[u32], page_size: u64) -> (HashMap<u32, ProcEntry>, HashMap<u32, Vec<u32>>) {
+    let mut procs = HashMap::with_capacity(roots.len() * 4);
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut stack: Vec<u32> = roots.to_vec();
+    let mut path = String::with_capacity(48);
+    let mut fallback = false;
+
+    while let Some(pid) = stack.pop() {
+        if procs.contains_key(&pid) {
+            continue;
+        }
+        let Some(entry) = read_proc_entry(pid, page_size, &mut path) else {
+            continue;
+        };
+        procs.insert(pid, entry);
+
+        // Fast single-thread check: `/proc/<pid>/task/<pid>/children` first; inspect extra threads only if needed.
+        use std::fmt::Write;
+        path.clear();
+        let _ = write!(path, "/proc/{pid}/task");
+        let Ok(tids) = std::fs::read_dir(&path) else { continue };
+        let mut kids = Vec::new();
+        for tid_ent in tids.flatten() {
+            let tid_name = tid_ent.file_name();
+            let Some(tid_s) = tid_name.to_str() else { continue };
+            path.clear();
+            let _ = write!(path, "/proc/{pid}/task/{tid_s}/children");
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    for tok in text.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<u32>() {
+                            kids.push(cpid);
+                            stack.push(cpid);
+                        }
                     }
-                });
-            }));
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Only trigger full fallback if the thread directory itself still exists (no CONFIG_PROC_CHILDREN).
+                    path.clear();
+                    let _ = write!(path, "/proc/{pid}/task/{tid_s}");
+                    if std::path::Path::new(&path).exists() {
+                        fallback = true;
+                        break;
+                    }
+                },
+                Err(_) => {},
+            }
         }
-        cx.notify();
+        if fallback {
+            break;
+        }
+        if !kids.is_empty() {
+            kids.sort_unstable();
+            kids.dedup();
+            children.insert(pid, kids);
+        }
     }
+
+    if fallback {
+        let all = scan_proc(page_size);
+        let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&pid, info) in &all {
+            map.entry(info.ppid).or_default().push(pid);
+        }
+        return (all, map);
+    }
+    (procs, children)
+}
+
+fn scan_proc(page_size: u64) -> HashMap<u32, ProcEntry> {
+    let mut map = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    let mut path = String::with_capacity(32);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if let Some(info) = read_proc_entry(pid, page_size, &mut path) {
+            map.insert(pid, info);
+        }
+    }
+    map
 }
 
 #[cfg(test)]
@@ -609,9 +569,7 @@ mod tests {
         assert_eq!(Reading::parse(""), None);
         assert_eq!(Reading::parse("pulse: unknown command watch"), None);
         assert_eq!(Reading::parse("{}"), None);
-        // a format from later, whose fields may mean something else
         assert_eq!(Reading::parse(&LINE.replace(r#""v":1"#, r#""v":2"#)), None);
-        // fields lumen has never heard of are no reason to stop
         assert!(Reading::parse(&LINE.replace(r#""v":1"#, r#""v":1,"new":{"a":[1]}"#)).is_some());
     }
 
@@ -638,7 +596,6 @@ mod tests {
         let tab = Use::default().with(&idle).with(&serve).with(&build);
         assert_eq!(tab.describe(), "cargo build · 6.0 cores · 5.5 GB");
         assert_eq!(tab.processes, 14);
-        // the job of the pane that works most, in whichever order they come
         assert_eq!(Use::default().with(&build).with(&serve).job.as_deref(), Some("cargo build"));
         let test = Use { cores: 4., job: Some("cargo test".into()), ..Use::default() };
         let lint = Use { cores: 3., job: Some("cargo clippy".into()), ..Use::default() };
@@ -656,11 +613,9 @@ mod tests {
         };
         let path = std::env::join_paths([scratch.join("empty"), bin.clone()]).unwrap();
         assert_eq!(find(Some(&path), Some(&home)), None);
-        // where `go install` puts it, for a lumen whose PATH doesn't have that folder
         put(&home.join("go/bin"), 0o755);
         assert_eq!(find(Some(&path), Some(&home)), Some(home.join("go/bin/pulse")));
         assert_eq!(find(None, Some(&home)), Some(home.join("go/bin/pulse")));
-        // a file that can't be run is not it; one on the PATH comes first
         put(&bin, 0o644);
         assert_eq!(find(Some(&path), Some(&home)), Some(home.join("go/bin/pulse")));
         put(&bin, 0o755);
@@ -671,8 +626,6 @@ mod tests {
 
     #[test]
     fn a_folder_that_is_not_named_from_the_root_is_passed_over() {
-        // An empty entry in PATH and `.` mean the folder lumen was started in. The
-        // same folder, named from here and from the root:
         let scratch = std::env::temp_dir().join(format!("lumen-pulse-here-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("pulse"), "#!/bin/sh\n").unwrap();
@@ -688,68 +641,5 @@ mod tests {
         std::fs::remove_dir_all(&scratch).unwrap();
         assert!(there);
         assert_eq!(found, (None, None, Some(scratch.join("pulse"))));
-    }
-
-    #[test]
-    fn a_line_without_end_is_not_read() {
-        // pulse ended in the middle of a line: what it had written of it says nothing
-        let mut output = std::io::Cursor::new(b"one\r\ntwo\n\nhalf a li".to_vec());
-        assert_eq!(next_line(&mut output, 16), Some(Some("one".to_string())));
-        assert_eq!(next_line(&mut output, 16), Some(Some("two".to_string())));
-        assert_eq!(next_line(&mut output, 16), Some(Some(String::new())));
-        assert_eq!(next_line(&mut output, 16), None);
-        assert_eq!(next_line(&mut output, 16), None);
-        // as long as allowed is read, longer is not
-        let mut output = std::io::Cursor::new(b"0123456789abcde\n0123456789abcdef\nmore\n".to_vec());
-        assert_eq!(next_line(&mut output, 16), Some(Some("0123456789abcde".to_string())));
-        assert_eq!(next_line(&mut output, 16), Some(None));
-        let mut endless = std::io::repeat(b'x').take(1 << 30);
-        assert_eq!(next_line(&mut BufReader::new(&mut endless), LONGEST), Some(None));
-        assert!(endless.limit() > (1 << 30) - 2 * LONGEST);
-    }
-
-    /// An input that takes so many bytes and then would wait.
-    struct Narrow(Vec<u8>, usize);
-
-    impl Write for Narrow {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let room = self.1 - self.0.len();
-            if room == 0 {
-                return Err(std::io::ErrorKind::WouldBlock.into());
-            }
-            let taken = room.min(bytes.len()).min(5);
-            self.0.extend_from_slice(&bytes[..taken]);
-            Ok(taken)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn what_pulse_does_not_take_at_once_is_told_later() {
-        let mut input = Narrow(Vec::new(), 12);
-        let mut unsent = send(&mut input, b"pids 4821 5133\n".to_vec());
-        assert_eq!(input.0, b"pids 4821 51");
-        assert_eq!(unsent, b"33\n");
-        // still no room: nothing is lost, and nothing told twice
-        unsent = send(&mut input, unsent);
-        unsent.extend_from_slice(b"pids 7\n");
-        input.1 = 64;
-        assert!(send(&mut input, unsent).is_empty());
-        assert_eq!(input.0, b"pids 4821 5133\npids 7\n");
-    }
-
-    #[test]
-    fn a_silent_pulse_is_given_time() {
-        assert_eq!(patience(3), Duration::from_secs(14));
-        assert_eq!(patience(60), Duration::from_secs(185));
-    }
-
-    #[test]
-    fn pulse_is_asked_in_its_own_words() {
-        assert_eq!(asking(&[4821, 5133]), "pids 4821 5133\n");
-        assert_eq!(asking(&[]), "pids\n");
     }
 }

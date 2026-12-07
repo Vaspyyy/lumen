@@ -9,32 +9,39 @@ repository = "https://github.com/Vaspyyy/lumen"
 [workspace]
 members = [".", "crates/lumen-link", "crates/lumen-mobile"]
 default-members = ["."]
-# The copies in vendor/ are not part of lumen (see vendor/README.md). They keep out of
-# this workspace with a [workspace] table of their own: with "." among the members,
-# Cargo would take them in whatever an exclude here said.
 
 [dependencies]
 # What a PC and a phone say to each other: pairing, the terminals a PC keeps.
 lumen-link = { path = "crates/lumen-link" }
-# GPUI Fast (longbridge/gpui-fast): Zed's GPUI, rendering with wgpu on Linux.
-gpui = { package = "gpui-fast", version = "0.1.14" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.14", features = ["wayland", "x11", "font-kit"] }
-# GPUI's renderer (vendored, see vendor/README.md): main starts the GPU early with it.
-gpui_wgpu = { package = "gpui-fast-wgpu", version = "0.1.14" }
-# GPUI's Linux platform (vendored too): a running lumen hands it a launcher's focus token.
-gpui_linux = { package = "gpui-fast-linux", version = "0.1.14", default-features = false }
-# The terminal itself: escape sequences, the grid, scrollback, selection, the PTY.
+# Kept solely for `src/phone/{keeper,replay}.rs` and `crates/lumen-mobile`.
 alacritty_terminal = "0.26"
+# Native Linux Wayland windowing, input, and Vulkan rendering (replaces gpui-fast / wgpu / naga).
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-cursor = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+xkbcommon = { version = "0.8", features = ["wayland"] }
+# Direct font rasterization and optional complex/ligature shaping (pure Rust, no freetype/harfbuzz C deps).
+swash = "0.2"
+rustybuzz = "0.20"
+# Core zero-overhead utilities for the SIMD VT grid and GPU buffers.
+bitflags = "2"
+bytemuck = { version = "1", features = ["derive"] }
+memchr = "2"
+parking_lot = "0.12"
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+rustc-hash = "2"
+unicode-width = "0.2"
+# Config, IPC, PTY multiplexing, inline images, phone keeper, and updates.
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 # Changing one setting in lumen.toml for `lumen settings`, keeping the rest of the file as it is.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 dirs = "5"
-futures = "0.3"
-# Waiting on the PTY, as alacritty_terminal's own event loop does.
 polling = "3"
-# Inline images (the kitty graphics protocol).
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Inline images (the kitty graphics protocol) and window background image.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 base64 = "0.22"
 flate2 = "1"
 # The phone side: QR codes for pairing, the system calls of the keeper, its messages.
@@ -46,16 +53,13 @@ sha2 = "0.10"
 
 [features]
 # A record of where the time goes between a key and the frame that shows it,
-# written while LUMEN_LAG names a file (see src/lag.rs). It turns on GPUI's
-# profiler, which costs a little on every frame: not for builds to keep.
-lag = ["gpui/profiler"]
+# written while LUMEN_LAG names a file (see src/lag.rs).
+lag = []
 
 [profile.dev]
 # The grid is drawn every frame: unoptimized, a full screen of text stutters.
 opt-level = 1
-# Full debug info was 758 of a debug lumen's 849 MB and filled target/ in every worktree.
-# Line tables keep file:line in panics, backtraces and profilers; a debugger can still
-# break on lines but no longer shows variables (add `debug = true` locally for that).
+# Line tables keep file:line in panics, backtraces and profilers without giant target/ dirs.
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
@@ -64,8 +68,3 @@ opt-level = 2
 [profile.release]
 strip = true
 lto = "thin"
-
-[patch.crates-io]
-# GPUI's renderer and its Linux platform, with lumen's changes: see vendor/README.md
-gpui-fast-wgpu = { path = "vendor/gpui-fast-wgpu" }
-gpui-fast-linux = { path = "vendor/gpui-fast-linux" }

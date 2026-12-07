@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui::{Global, Hsla, Rgba, WindowBackgroundAppearance, WindowDecorations};
+use crate::ui_types::{Hsla, Rgba, WindowBackgroundAppearance, WindowDecorations};
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 // What an Alacritty theme says that lumen has no use for: taken, so that the
@@ -860,8 +860,6 @@ impl Default for Config {
     }
 }
 
-impl Global for Config {}
-
 impl Config {
     pub fn path() -> PathBuf {
         dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("lumen").join("lumen.toml")
@@ -962,6 +960,7 @@ impl Config {
     }
 
     /// What the window lets through of what is behind it.
+    #[allow(dead_code)]
     pub fn appearance(&self) -> WindowBackgroundAppearance {
         if self.window.opacity < 1. {
             if self.window.blur { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent }
@@ -1004,7 +1003,7 @@ impl Config {
             divider: or(set.divider, 0.08),
             tab_bar: set.tab_bar.map(Tint::hsla),
             active_tab: or(set.active_tab, 0.09),
-            shadow: set.shadow.map(Tint::hsla).unwrap_or_else(|| gpui::black().opacity(0.35)),
+            shadow: set.shadow.map(Tint::hsla).unwrap_or_else(|| crate::ui_types::black().opacity(0.35)),
         }
     }
 
@@ -1433,15 +1432,15 @@ mod tests {
     fn lumens_own_colors_follow_the_theme() {
         // white on lumen's dark theme, at the shades lumen always had
         let dark = Config::default().ui();
-        assert_eq!(dark.text, gpui::white());
-        assert_eq!(dark.border, gpui::white().opacity(0.1));
-        assert_eq!(dark.divider, gpui::white().opacity(0.08));
-        assert_eq!(dark.active_tab, gpui::white().opacity(0.09));
+        assert_eq!(dark.text, crate::ui_types::white());
+        assert_eq!(dark.border, crate::ui_types::white().opacity(0.1));
+        assert_eq!(dark.divider, crate::ui_types::white().opacity(0.08));
+        assert_eq!(dark.active_tab, crate::ui_types::white().opacity(0.09));
         assert_eq!(dark.tab_bar, None);
         // black on a light one, where white would not be seen
         let light: Config = toml::from_str("[colors.primary]\nbackground = \"#fafafa\"\n").unwrap();
-        assert_eq!(light.ui().text, gpui::black());
-        assert_eq!(light.ui().border, gpui::black().opacity(0.1));
+        assert_eq!(light.ui().text, crate::ui_types::black());
+        assert_eq!(light.ui().border, crate::ui_types::black().opacity(0.1));
         // what is set wins, and what isn't follows the text that is set
         let set: Config =
             toml::from_str("[colors.ui]\ntext = \"#ff0000\"\ntab_bar = \"#00000080\"\ndivider = \"#00ff00\"\n")

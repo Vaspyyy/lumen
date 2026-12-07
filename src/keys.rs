@@ -8,8 +8,8 @@
 //! Shift+Enter. A program that wants to can switch on the kitty keyboard
 //! protocol, where every key has a sequence of its own.
 
-use alacritty_terminal::term::TermMode;
-use gpui::{Keystroke, Modifiers};
+use crate::ui_types::{Keystroke, Modifiers};
+use crate::vt::TermMode;
 
 /// xterm's modifier parameter: 1 + shift (1) + alt (2) + ctrl (4).
 fn modifier_param(m: &Modifiers) -> u8 {

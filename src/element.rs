@@ -1,148 +1,79 @@
-//! Draws a terminal's grid.
+//! Incremental GPU cell-grid packer, cursor glide/blink-fade animator, block-element
+//! coalescer, ligature overlay builder, command gutter pills, and Kitty image coalescer.
 //!
-//! Static grid geometry is built inside [`GridView`], cached in [`GridCache`],
-//! and painted inside flat [`Window::paint_layer`] batches so `gpui-fast`
-//! retains and replays the scene across cursor blink and glide frames without
-//! re-locking the terminal, re-shaping text, or touching the glyph atlas.
-//! Printable ASCII cells outside ligatures resolve through a per-face glyph
-//! table directly into [`Window::paint_glyph`].
+//! When `terminal.generation()` is unchanged (pure cursor blink or smooth glide frames),
+//! [`PanePainter::build`] neither locks `Term` nor writes a single byte into the pane's
+//! persistently mapped `GpuCell` SSBO.
 
-use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::color::{COUNT as COLOR_COUNT, Colors as Overrides};
-use alacritty_terminal::term::search::Match;
-use alacritty_terminal::vte::ansi::{CursorShape, Rgb as VteRgb};
-use gpui::{
-    App, BorderStyle, Bounds, BoxShadow, Context, Corners, CursorStyle, DispatchPhase, Element, ElementId,
-    ElementInputHandler, Entity, FocusHandle, Font, FontFeatures, FontId, FontStyle, FontWeight, GlobalElementId,
-    GlyphId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Position, Render, RenderImage, ScrollEvent, ShapedLine, Size, StrikethroughStyle,
-    Style, TextAlign, TextRun, UnderlineStyle, Window, WindowTextSystem, fill, font, point, px, quad, relative, size,
-    transparent_black, underline_y_offset,
-};
 
 use crate::blocks::{self, snap};
 use crate::commands::{self, Status};
-use crate::config::{Config, Rgb, Unfocused};
-use crate::graphics;
+use crate::config::{Config, Unfocused};
+use crate::fonts::{ASCII_FIRST, AtlasGlyph, FontSystem, GridMetrics, may_have_ligature};
 use crate::palette::{self, PaletteLut};
-use crate::terminal::{TermSize, Terminal};
-use crate::view::TerminalView;
+use crate::render::{GpuCell, GpuQuad, ImageDraw, PaneDraw, Renderer, quad_flag, quad_kind};
+use crate::terminal::Terminal;
+use crate::ui_types::{Bounds, Hsla, Pixels, Point, Size, pack_rgba_u8, point, px, size};
+use crate::vt::{Column, CursorShape, Flags, Line, Match, PackedColor, Point as GridPoint, TermMode, extra_flag};
 
-/// Where the grid is on screen: what turns a mouse position into a cell.
+/// Where a pane's grid sits on screen (logical pixels), for mouse-to-cell mapping.
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
-    /// The pane.
     pub bounds: Bounds<Pixels>,
-    /// The top left of the grid, which is inset from the pane's.
     pub origin: Point<Pixels>,
     pub cell: Size<Pixels>,
     pub cols: usize,
     pub rows: usize,
-    /// The cursor's cell, while it is on screen.
     pub cursor: Option<Bounds<Pixels>>,
 }
 
 impl Geometry {
-    /// The cell under `position` (clamped into the grid) and whether the
-    /// position is in the cell's right half.
     pub fn cell_at(&self, position: Point<Pixels>) -> (usize, usize, bool) {
-        let x = ((position.x - self.origin.x) / self.cell.width).max(0.);
-        let y = ((position.y - self.origin.y) / self.cell.height).max(0.);
+        let x = ((position.x - self.origin.x) / self.cell.width).max(0.0);
+        let y = ((position.y - self.origin.y) / self.cell.height).max(0.0);
         let col = (x as usize).min(self.cols.saturating_sub(1));
         let row = (y as usize).min(self.rows.saturating_sub(1));
         (col, row, x.fract() >= 0.5)
     }
 }
 
-/// The mark of a command, beside its own lines: where the mouse is on it.
+/// Interactive gutter hotspot for an OSC 133 command mark.
 #[derive(Clone, Copy, Debug)]
 pub struct MarkSpot {
-    /// The command's number in the terminal's log.
     pub id: u32,
-    /// The first of its lines on screen.
+    #[allow(dead_code)]
     pub row: usize,
-    /// From the pane's edge to the grid, as tall as the command's lines.
     pub bounds: Bounds<Pixels>,
 }
 
-/// The font and the size of a cell, for a config and a pane's zoom.
-#[derive(Clone)]
-pub struct Metrics {
-    /// The font plain text is drawn in.
-    pub font: Font,
-    /// How heavy bold text is.
-    pub bold: FontWeight,
-    pub font_size: Pixels,
-    pub cell: Size<Pixels>,
-}
-
-impl Metrics {
-    pub fn new(config: &Config, zoom: f32, window: &Window) -> Metrics {
-        let text_system = window.text_system();
-        let font_size = px(config.font.size * 4. / 3. * zoom);
-        let mut font = font(crate::fonts::grid(&config.font.family, text_system));
-        font.weight = FontWeight(f32::from(config.font.weight));
-        if !config.font.ligatures {
-            // the two ways a font joins letters: by their context, and as plain ligatures
-            font.features = FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]));
-        }
-        let font_id = text_system.resolve_font(&font);
-        let width = text_system.advance(font_id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
-        // letter spacing widens the cell: each character stays at the left of its own
-        let width = (width + px(config.font.letter_spacing)).max(px(1.));
-        let ascent = f32::from(text_system.ascent(font_id, font_size));
-        let descent = f32::from(text_system.descent(font_id, font_size));
-        let height = px(((ascent + descent.abs()) * config.font.line_height).ceil().max(1.));
-        let bold = FontWeight(f32::from(config.font.bold_weight));
-        Metrics { font, bold, font_size, cell: size(width, height) }
-    }
-
-    /// The grid that fits into an area of this size.
-    pub fn grid(&self, area: Size<Pixels>, config: &Config) -> TermSize {
-        let pad = config.window.padding;
-        TermSize {
-            cols: (((area.width - px(pad.x) * 2.) / self.cell.width) as usize).max(2),
-            rows: (((area.height - px(pad.y) * 2.) / self.cell.height) as usize).max(1),
-            cell_width: self.cell.width.into(),
-            cell_height: self.cell.height.into(),
-        }
-    }
-}
-
-/// The cursor on its way from one cell to another.
+/// Smooth cubic-eased cursor glide state.
 #[derive(Clone, Copy, Default)]
 pub struct Motion {
     from: (f32, f32),
     to: (f32, f32),
     start: Option<Instant>,
-    /// Whether the cursor was on screen the frame before: it glides from
-    /// where it was, and appears where it is.
     shown: bool,
 }
 
 impl Motion {
-    /// Where the cursor is `now`, on a glide that takes `glide`, and whether it still moves.
+    pub fn reset(&mut self) {
+        self.shown = false;
+        self.start = None;
+    }
+
     fn at(&self, now: Instant, glide: Duration) -> ((f32, f32), bool) {
         let Some(start) = self.start else { return (self.to, false) };
         let t = now.duration_since(start).as_secs_f32() / glide.as_secs_f32().max(0.001);
-        if t >= 1. {
+        if t >= 1.0 {
             return (self.to, false);
         }
-        // fast out of the old cell, soft into the new one
-        let eased = 1. - (1. - t).powi(3);
+        let eased = 1.0 - (1.0 - t).powi(3);
         let lerp = |a: f32, b: f32| a + (b - a) * eased;
         ((lerp(self.from.0, self.to.0), lerp(self.from.1, self.to.1)), true)
     }
 
-    /// Where the cursor is drawn now that it belongs at `target`, and
-    /// whether it is still moving.
     fn toward(&mut self, target: (f32, f32), now: Instant, glide: Duration) -> ((f32, f32), bool) {
         if !self.shown {
             *self = Motion { from: target, to: target, start: None, shown: true };
@@ -154,1496 +85,1051 @@ impl Motion {
     }
 }
 
-/// Printable ASCII range `0x21..=0x7E` (space `0x20` produces no painted glyph).
-const ASCII_FIRST: u8 = 0x21;
-const ASCII_COUNT: usize = (0x7e - 0x21) + 1;
-
-#[derive(Clone, Copy, Default)]
-enum AsciiSlot {
-    #[default]
-    Unknown,
-    Direct {
-        font_id: FontId,
-        glyph_id: GlyphId,
-        x: Pixels,
-        y: Pixels,
-    },
-    Complex,
-}
-
-struct FontCache {
-    key: (u64, u32, u32),
-    metrics: Metrics,
-    thickness: Pixels,
-    faces: [Font; 4],
-    underline_y: [Pixels; 4],
-    strike_y: [Pixels; 4],
-    ascii: [[AsciiSlot; ASCII_COUNT]; 4],
-}
-
-impl FontCache {
-    fn new(config: &Config, zoom: f32, scale: f32, window: &Window) -> Self {
-        let metrics = Metrics::new(config, zoom, window);
-        let base = &metrics.font;
-        let faces = [
-            base.clone(),
-            Font { weight: metrics.bold, ..base.clone() },
-            Font { style: FontStyle::Italic, ..base.clone() },
-            Font { weight: metrics.bold, style: FontStyle::Italic, ..base.clone() },
-        ];
-        let text_system = window.text_system();
-        let mut underline_y = [px(0.); 4];
-        let mut strike_y = [px(0.); 4];
-        for (idx, face) in faces.iter().enumerate() {
-            let id = text_system.resolve_font(face);
-            let ascent = text_system.ascent(id, metrics.font_size);
-            let descent = text_system.descent(id, metrics.font_size);
-            let baseline_y = (metrics.cell.height - ascent - descent) / 2. + ascent;
-            underline_y[idx] = underline_y_offset(metrics.cell.height, ascent, descent);
-            strike_y[idx] = ((ascent * 0.5) + baseline_y) * 0.5;
-        }
-        let thickness = px((f32::from(metrics.font_size) / 14.).round().max(1.));
-        Self {
-            key: (config.generation(), zoom.to_bits(), scale.to_bits()),
-            metrics,
-            thickness,
-            faces,
-            underline_y,
-            strike_y,
-            ascii: [[AsciiSlot::Unknown; ASCII_COUNT]; 4],
-        }
-    }
-
-    #[inline]
-    fn ascii_glyph(&mut self, face_idx: usize, byte: u8, text_system: &WindowTextSystem) -> AsciiSlot {
-        let slot_idx = usize::from(byte - ASCII_FIRST);
-        let cached = self.ascii[face_idx][slot_idx];
-        if !matches!(cached, AsciiSlot::Unknown) {
-            return cached;
-        }
-        let buf = [byte];
-        let text = std::str::from_utf8(&buf).unwrap();
-        let run = TextRun {
-            len: 1,
-            font: self.faces[face_idx].clone(),
-            color: gpui::black(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let layout = text_system.layout_line(text, self.metrics.font_size, &[run], Some(self.metrics.cell.width));
-        let resolved =
-            if layout.runs.len() == 1 && layout.runs[0].glyphs.len() == 1 && !layout.runs[0].glyphs[0].is_emoji {
-                let shaped_run = &layout.runs[0];
-                let glyph = &shaped_run.glyphs[0];
-                let baseline_y = (self.metrics.cell.height - layout.ascent - layout.descent) / 2. + layout.ascent;
-                AsciiSlot::Direct {
-                    font_id: shaped_run.font_id,
-                    glyph_id: glyph.id,
-                    x: glyph.position.x,
-                    y: baseline_y + glyph.position.y,
-                }
-            } else {
-                AsciiSlot::Complex
-            };
-        self.ascii[face_idx][slot_idx] = resolved;
-        resolved
-    }
-}
-
-#[inline]
-fn face_index(bold: bool, italic: bool) -> usize {
-    usize::from(bold) | (usize::from(italic) << 1)
-}
-
+/// Snapshot of the character under the cursor so block-cursor contrast stays accurate during
+/// zero-lock blink/glide frames.
 #[derive(Clone, Copy)]
-struct CachedGlyph {
-    origin: Point<Pixels>,
-    font_id: FontId,
-    glyph_id: GlyphId,
-    color: Hsla,
-    is_emoji: bool,
+struct CursorCellInfo {
+    col: usize,
+    row: usize,
+    shape: CursorShape,
+    blinking: bool,
+    wide: bool,
+    ch: char,
+    face_slot: usize,
+    block: Option<blocks::Shape>,
+    glyph: Option<AtlasGlyph>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct GridKey {
+/// Retained per-pane CPU cache supporting row-level incremental SSBO packing and zero-lock animations.
+#[derive(Default)]
+pub struct PaneCache {
     term_gen: u64,
     config_gen: u64,
-    zoom_bits: u32,
-    scale_bits: u32,
-    bounds_bits: [u32; 4],
+    palette_gen: u64,
+    atlas_reset_gen: u64,
+    search_key: (usize, Option<usize>, u64),
     hovered_mark: Option<u32>,
-    search_key: Option<(usize, usize, Option<usize>)>,
-}
-
-/// Persistent buffers and cached glyph lists for one terminal pane.
-#[derive(Default)]
-pub struct GridCache {
-    fonts: Option<FontCache>,
-    palette_config_gen: u64,
-    palette_overrides: Option<Box<[Option<VteRgb>; COLOR_COUNT]>>,
+    cols: usize,
+    rows: usize,
+    origin_px: [f32; 2],
+    cell_px: [f32; 2],
+    had_selection: bool,
+    display_offset: usize,
     palette: PaletteLut,
-    key: Option<GridKey>,
-    origin: Point<Pixels>,
-    cell: Size<Pixels>,
-    font_size: Pixels,
-    thickness: Pixels,
-    ground: Option<Hsla>,
-    behind: Option<Rgb>,
-    ink: Hsla,
+    ground: Option<u32>,
     cursor_color: Hsla,
     on_cursor: Hsla,
-    pointer: CursorStyle,
-    /// Raw visible cursor cell before unfocused-shape override: row, col, width, shape, char, flags.
-    cursor: Option<(usize, usize, usize, CursorShape, char, Flags)>,
-    lag_content: Option<u64>,
-    /// Set when `GridElement::prepaint` actually rebuilt the grid so `lag::paint` includes its time.
-    rebuilt_started: Option<Instant>,
-    // Painted layers, reused across frames without freeing capacity.
-    rects: Vec<(Bounds<Pixels>, Hsla)>,
-    search_rects: Vec<(Bounds<Pixels>, Hsla)>,
-    pills: Vec<(Bounds<Pixels>, Hsla)>,
-    images: Vec<ImageLayout>,
-    fills: Vec<(Bounds<Pixels>, Hsla)>,
-    underlines: Vec<(Point<Pixels>, Pixels, UnderlineStyle)>,
-    strikes: Vec<(Point<Pixels>, Pixels, StrikethroughStyle)>,
-    glyphs: Vec<CachedGlyph>,
-    // Scratch buffers reused during grid rebuilds.
-    backgrounds: Vec<(usize, usize, usize, Hsla)>,
-    found: Vec<(usize, usize, usize, Hsla)>,
-    block_cells: Vec<(usize, usize, usize, blocks::Shape, Hsla)>,
-    image_cells: Vec<(usize, usize, u32, usize, usize)>,
-    pieces: Vec<(usize, usize, usize, usize, u32, usize, usize)>,
-    blocks: Vec<(usize, usize, usize, usize, u32, usize, usize)>,
-    block_index: HashMap<(usize, usize, u32, usize), usize>,
-    marked: Vec<(u32, usize, usize)>,
-    commands: Vec<(u32, usize, usize, Hsla)>,
-    runs: Vec<Run>,
-    run_text: String,
+    cursor_info: Option<CursorCellInfo>,
+    /// Per-row cached block-element fill quads + ligature/combining overlay quads (indexed by visible row).
+    row_fills: Vec<Vec<GpuQuad>>,
+    row_overlays: Vec<Vec<GpuQuad>>,
+    pills: Vec<GpuQuad>,
+    search_rects: Vec<GpuQuad>,
+    images: Vec<ImageDraw>,
+    pub mark_spots: Vec<MarkSpot>,
+    pub content_hash: u64,
 }
 
-impl GridCache {
-    fn ensure_fonts(&mut self, config: &Config, zoom: f32, scale: f32, window: &Window) -> &mut FontCache {
-        let key = (config.generation(), zoom.to_bits(), scale.to_bits());
-        let valid = self.fonts.as_ref().is_some_and(|cached| cached.key == key);
-        if !valid {
-            self.fonts = Some(FontCache::new(config, zoom, scale, window));
-        }
-        self.fonts.as_mut().unwrap()
-    }
-
-    fn ensure_palette(&mut self, config_gen: u64, overrides: &Overrides, colors: &crate::config::Colors) {
-        let same_config = self.palette_config_gen == config_gen;
-        let same_overrides =
-            self.palette_overrides.as_ref().is_some_and(|prev| (0..COLOR_COUNT).all(|i| prev[i] == overrides[i]));
-        if same_config && same_overrides {
-            return;
-        }
-        let saved = self.palette_overrides.get_or_insert_with(|| Box::new([None; COLOR_COUNT]));
-        for (i, slot) in saved.iter_mut().enumerate() {
-            *slot = overrides[i];
-        }
-        self.palette_config_gen = config_gen;
-        self.palette.rebuild(overrides, colors);
-    }
-}
-
-/// Retained child view that paints only the terminal grid (not the blinking/gliding cursor).
-/// Because cursor blink and glide do not notify this entity, `gpui-fast` replays its painted
-/// scene directly via `Scene::replay` with zero terminal locks or glyph atlas lookups.
-pub struct GridView {
-    terminal: Entity<Terminal>,
-    geometry: Rc<StdCell<Option<Geometry>>>,
-    marks: Rc<RefCell<Vec<MarkSpot>>>,
-    cache: Rc<RefCell<GridCache>>,
+/// Inputs describing transient view state layered over the cached pane grid.
+pub struct DrawParams<'a> {
+    pub pane_id: u64,
+    pub bounds_logical: Bounds<Pixels>,
+    pub scale: f32,
     pub zoom: f32,
+    pub focused: bool,
+    pub cursor_on: bool,
+    pub blink_at: Instant,
+    pub inactive_dim: f32,
+    pub hovered_link: &'a [(usize, usize, usize)],
     pub hovered_mark: Option<u32>,
-    pub search: Option<(Rc<[Match]>, Option<usize>)>,
+    pub composing: Option<&'a str>,
+    pub search_matches: &'a [Match],
+    pub search_current: Option<usize>,
+    pub search_gen: u64,
+    pub now: Instant,
+    pub win_clip: bool,
 }
 
-impl GridView {
-    pub fn new(
-        terminal: Entity<Terminal>,
-        geometry: Rc<StdCell<Option<Geometry>>>,
-        marks: Rc<RefCell<Vec<MarkSpot>>>,
-        cache: Rc<RefCell<GridCache>>,
-    ) -> Self {
-        Self { terminal, geometry, marks, cache, zoom: 1., hovered_mark: None, search: None }
-    }
+/// Output of packing and layering one pane for the current frame.
+pub struct PaneBuildOut {
+    pub draw: PaneDraw,
+    pub geometry: Geometry,
+    /// True when the pane needs continuous display-rate frames (smooth glide or active blink fade).
+    pub animating: bool,
 }
 
-impl Render for GridView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        GridElement {
-            terminal: self.terminal.clone(),
-            geometry: self.geometry.clone(),
-            marks: self.marks.clone(),
-            cache: self.cache.clone(),
-            zoom: self.zoom,
-            hovered_mark: self.hovered_mark,
-            search: self.search.clone(),
-        }
-    }
+/// Computes `(origin_logical, metrics)` for a pane of `bounds_logical`.
+pub fn pane_origin(
+    bounds: Bounds<Pixels>,
+    metrics: GridMetrics,
+    cols: usize,
+    rows: usize,
+    config: &Config,
+) -> Point<Pixels> {
+    let pad = config.window.padding;
+    let (ox, oy) = if config.window.dynamic_padding {
+        let extra_x = (bounds.size.width.0 - pad.x * 2.0 - cols as f32 * metrics.cell_width).max(0.0);
+        let extra_y = (bounds.size.height.0 - pad.y * 2.0 - rows as f32 * metrics.cell_height).max(0.0);
+        (bounds.origin.x.0 + pad.x + extra_x * 0.5, bounds.origin.y.0 + pad.y + extra_y * 0.5)
+    } else {
+        (bounds.origin.x.0 + pad.x, bounds.origin.y.0 + pad.y)
+    };
+    point(snap(px(ox), metrics.scale), snap(px(oy), metrics.scale))
 }
 
-struct GridElement {
-    terminal: Entity<Terminal>,
-    geometry: Rc<StdCell<Option<Geometry>>>,
-    marks: Rc<RefCell<Vec<MarkSpot>>>,
-    cache: Rc<RefCell<GridCache>>,
-    zoom: f32,
-    hovered_mark: Option<u32>,
-    search: Option<(Rc<[Match]>, Option<usize>)>,
-}
+/// Packs any dirty rows directly into the pane's persistently mapped Vulkan SSBO and appends
+/// background, pill, image, block-element, ligature, cursor, and dim quads into `quads`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pane(
+    terminal: &Terminal,
+    cache: &mut PaneCache,
+    motion: &mut Motion,
+    config: &Config,
+    fonts: &mut FontSystem,
+    renderer: &mut Renderer,
+    params: &DrawParams<'_>,
+    quads: &mut Vec<GpuQuad>,
+) -> Result<PaneBuildOut, String> {
+    let paint_start = Instant::now();
+    let _ = fonts.sync(config, params.zoom, params.scale);
+    let metrics = fonts.metrics;
+    let scale = params.scale.max(0.5);
 
-impl IntoElement for GridElement {
-    type Element = Self;
+    let cols = terminal.size.cols.max(1);
+    let rows = terminal.size.rows.max(1);
+    let origin_log = pane_origin(params.bounds_logical, metrics, cols, rows, config);
+    let origin_px = [(origin_log.x.0 * scale).round(), (origin_log.y.0 * scale).round()];
+    let cell_px = [metrics.cell_w_px, metrics.cell_h_px];
+    let pane_px = [
+        (params.bounds_logical.origin.x.0 * scale).round(),
+        (params.bounds_logical.origin.y.0 * scale).round(),
+        (params.bounds_logical.size.width.0 * scale).round(),
+        (params.bounds_logical.size.height.0 * scale).round(),
+    ];
+    let pane_clip = [pane_px[0], pane_px[1], pane_px[0] + pane_px[2], pane_px[1] + pane_px[3]];
+    let wflag = if params.win_clip { quad_flag::WIN_CLIP } else { 0 };
 
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
+    let term_gen = terminal.generation();
+    let config_gen = config.generation();
+    let search_key = (params.search_matches.len(), params.search_current, params.search_gen);
+    let geom_changed = cache.cols != cols
+        || cache.rows != rows
+        || (cache.origin_px[0] - origin_px[0]).abs() > 0.01
+        || (cache.origin_px[1] - origin_px[1]).abs() > 0.01
+        || (cache.cell_px[0] - cell_px[0]).abs() > 0.01
+        || (cache.cell_px[1] - cell_px[1]).abs() > 0.01;
+    let atlas_reset = cache.atlas_reset_gen != fonts.atlas_reset_gen;
+    let need_sync = cache.term_gen != term_gen
+        || cache.config_gen != config_gen
+        || cache.search_key != search_key
+        || cache.hovered_mark != params.hovered_mark
+        || geom_changed
+        || atlas_reset;
 
-impl Element for GridElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = relative(1.).into();
-        (window.request_layout(style, None, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let started = Instant::now();
-        let scale = window.scale_factor();
-        let (term_size, origin, cell, font_size, thickness, config_gen) = {
-            let config = cx.global::<Config>();
-            let mut cache = self.cache.borrow_mut();
-            let font_cache = cache.ensure_fonts(config, self.zoom, scale, window);
-            let cell = font_cache.metrics.cell;
-            let font_size = font_cache.metrics.font_size;
-            let thickness = font_cache.thickness;
-            let term_size = font_cache.metrics.grid(bounds.size, config);
-            let pad = config.window.padding;
-            let (mut left, mut top) = (px(pad.x), px(pad.y));
-            if config.window.dynamic_padding {
-                // what is left beyond the last whole cell goes to both sides alike
-                left += ((bounds.size.width - left * 2. - cell.width * term_size.cols as f32) / 2.).max(px(0.));
-                top += ((bounds.size.height - top * 2. - cell.height * term_size.rows as f32) / 2.).max(px(0.));
-            }
-            let origin = point((bounds.origin.x + left).round(), (bounds.origin.y + top).round());
-            (term_size, origin, cell, font_size, thickness, config.generation())
-        };
-
-        if self.terminal.read(cx).size != term_size {
-            self.terminal.update(cx, |terminal, _| terminal.resize(term_size));
-        }
-
-        let term_gen = self.terminal.read(cx).generation();
-        let key = GridKey {
-            term_gen,
-            config_gen,
-            zoom_bits: self.zoom.to_bits(),
-            scale_bits: scale.to_bits(),
-            bounds_bits: [
-                f32::from(bounds.origin.x).to_bits(),
-                f32::from(bounds.origin.y).to_bits(),
-                f32::from(bounds.size.width).to_bits(),
-                f32::from(bounds.size.height).to_bits(),
-            ],
-            hovered_mark: self.hovered_mark,
-            search_key: self.search.as_ref().map(|(m, cur)| (Rc::as_ptr(m) as *const () as usize, m.len(), *cur)),
-        };
-
-        let mut cache = self.cache.borrow_mut();
-        if cache.key.as_ref() == Some(&key) {
-            return;
-        }
-        cache.rebuilt_started = Some(started);
-        cache.key = Some(key);
-        cache.origin = origin;
-        cache.cell = cell;
-        cache.font_size = font_size;
-        cache.thickness = thickness;
-
-        let (cols, rows) = (term_size.cols, term_size.rows);
-        let (cell_width, cell_height) = (cell.width, cell.height);
-        let geometry = Geometry { bounds, origin, cell, cols, rows, cursor: None };
-        self.geometry.set(Some(geometry));
-
-        let cell_bounds = |col: usize, row: usize, cells: usize| {
-            let x = |col: usize| snap(origin.x + cell_width * col as f32, scale);
-            let y = |row: usize| snap(origin.y + cell_height * row as f32, scale);
-            Bounds::from_corners(point(x(col), y(row)), point(x(col + cells), y(row + 1)))
-        };
-
-        let config = cx.global::<Config>();
-        let colors = &config.colors;
-        let accent = config.accent();
-        let ligatures = config.font.ligatures;
-        let record_lag = crate::lag::enabled();
-        let mut lag_hasher = record_lag.then(std::hash::DefaultHasher::new);
-
-        let cache = &mut *cache;
-        cache.backgrounds.clear();
-        cache.found.clear();
-        cache.block_cells.clear();
-        cache.image_cells.clear();
-        cache.marked.clear();
-        cache.commands.clear();
-        cache.runs.clear();
-        cache.run_text.clear();
-        cache.underlines.clear();
-        cache.strikes.clear();
-        cache.glyphs.clear();
-
-        let ground;
-        let behind;
-        let ink;
-        let cursor_color;
-        let on_cursor;
-        let pointer;
-        let cursor;
-        let default_bg_hsla = colors.primary.background.hsla();
-        let has_commands = self.terminal.read(cx).has_commands();
+    // Ensure pane SSBO exists; `reallocated` forces a full grid repack.
+    let total_cells = cols * rows;
+    if need_sync {
+        // Free dropped Kitty textures lazily without locking when nothing is pending.
+        if terminal.images.has_dropped()
+            && let Ok(mut store) = terminal.images.lock()
         {
-            let terminal = self.terminal.read(cx);
-            let term = terminal.term.lock();
-            let content = term.renderable_content();
-            let offset = content.display_offset as i32;
-            let overrides = content.colors;
-            cache.ensure_palette(config_gen, overrides, colors);
+            let dropped = store.take_dropped(false);
+            renderer.drop_images(&dropped);
+        }
 
-            ground = palette::ground(overrides, colors);
-            behind = ground.unwrap_or(colors.primary.background);
-            let ink_rgb = palette::ink(overrides, colors);
-            ink = ink_rgb.hsla();
-            let (of_cursor, under_cursor) = palette::cursor(overrides, colors);
-            (cursor_color, on_cursor) = (of_cursor.hsla(), under_cursor.hsla());
-            // The theme's colors for the selection were chosen for the theme's
-            // background: on one a program has set, they may be lost.
-            let selection_rgb = colors.selection.background.filter(|_| ground.is_none());
-            let selection_bg = selection_rgb.map(|c| c.hsla());
-            const WASH: f32 = 0.28;
-            let selected_on = selection_rgb.unwrap_or_else(|| palette::over(ink_rgb, WASH, behind));
-            let selection_fg = colors.selection.text.filter(|_| ground.is_none()).map(|c| c.hsla());
-            let mut run: Option<Run> = None;
-            pointer = if self.hovered_mark.is_some() {
-                CursorStyle::PointingHand
-            } else if content.mode.intersects(TermMode::MOUSE_MODE) {
-                CursorStyle::Arrow
-            } else {
-                CursorStyle::IBeam
-            };
+        let mut term = terminal.term.lock();
+        let grid_cols = term.columns();
+        let grid_rows = term.screen_lines();
+        let use_cols = cols.min(grid_cols);
+        let use_rows = rows.min(grid_rows);
+        let offset = term.grid().display_offset();
+        let selection = term.selection_range();
+        let has_sel = selection.is_some();
 
-            let mut on_match = None;
-            if let Some((matches, current)) = &self.search {
-                on_match = current.and_then(|i| matches.get(i)).cloned();
-                let (top, bottom) = (-offset, rows as i32 - 1 - offset);
-                let first = matches.partition_point(|m| m.end().line.0 < top);
-                for found_match in matches[first..].iter().take_while(|m| m.start().line.0 <= bottom) {
-                    if Some(found_match) == on_match.as_ref() {
-                        continue;
-                    }
-                    let (start, end) = (found_match.start(), found_match.end());
-                    for line in start.line.0.max(top)..=end.line.0.min(bottom) {
-                        let from = if line == start.line.0 { start.column.0 } else { 0 };
-                        let to = if line == end.line.0 { end.column.0 } else { cols.saturating_sub(1) };
-                        cache.found.push(((line + offset) as usize, from, to + 1 - from.min(to), accent.opacity(0.3)));
-                    }
-                }
+        let palette_changed = cache.config_gen != config_gen || cache.palette_gen != term.palette_gen;
+        if palette_changed {
+            cache.palette.rebuild(term.colors(), &config.colors);
+            cache.palette_gen = term.palette_gen;
+        }
+        let ground_rgb = palette::ground(term.colors(), &config.colors);
+        cache.ground = ground_rgb.map(|c| {
+            let a = (config.window.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pack_rgba_u8(c.0, c.1, c.2, a)
+        });
+        let behind = ground_rgb.unwrap_or(config.colors.primary.background);
+        let ink = palette::ink(term.colors(), &config.colors);
+        let (cur_rgb, on_cur_rgb) = palette::cursor(term.colors(), &config.colors);
+        cache.cursor_color = cur_rgb.hsla();
+        cache.on_cursor = on_cur_rgb.hsla();
+
+        let sel_bg_rgb = config.colors.selection.background.unwrap_or(ink);
+        let sel_bg_alpha: f32 = if config.colors.selection.background.is_some() { 1.0 } else { 0.28 };
+        let sel_bg_u32 = pack_rgba_u8(sel_bg_rgb.0, sel_bg_rgb.1, sel_bg_rgb.2, (sel_bg_alpha * 255.0).round() as u8);
+        let sel_on = palette::over(sel_bg_rgb, sel_bg_alpha, behind);
+        let sel_fg_override = config.colors.selection.text.map(|c| pack_rgba_u8(c.0, c.1, c.2, 255));
+
+        let (_, reallocated) = renderer.pane_cells_mut(params.pane_id, total_cells)?;
+        let full_repack = reallocated
+            || geom_changed
+            || atlas_reset
+            || palette_changed
+            || cache.display_offset != offset
+            || has_sel
+            || cache.had_selection
+            || term.grid_mut().take_all_dirty();
+
+        if cache.row_fills.len() != rows {
+            cache.row_fills.resize_with(rows, Vec::new);
+            cache.row_overlays.resize_with(rows, Vec::new);
+        }
+
+        let bold_bright = config.colors.draw_bold_text_with_bright_colors;
+        let ligatures_on = config.font.ligatures;
+        let top_line = -(offset as i32);
+        let baseline_px = metrics.baseline_px;
+        let font_size_px = metrics.font_size_px;
+
+        // Collect Kitty image cells across visible rows (only when `row.extra` carries images).
+        let mut any_images = false;
+        let mut raw_img_runs: Vec<(u32, usize, usize, usize, u16, u16)> = Vec::new();
+        let mut ascii_run_buf: Vec<u8> = Vec::new();
+
+        {
+            let (gpu_cells, _) = renderer.pane_cells_mut(params.pane_id, total_cells)?;
+            if full_repack && (use_cols < cols || use_rows < rows) {
+                gpu_cells.fill(GpuCell::default());
             }
 
-            let draw_bold_bright = colors.draw_bold_text_with_bright_colors;
-            for indexed in content.display_iter {
-                let row = indexed.point.line.0 + offset;
-                if row < 0 || row as usize >= rows {
-                    continue;
-                }
-                let (row, col) = (row as usize, indexed.point.column.0);
-                let cell = indexed.cell;
-                if cell.extra.is_some()
-                    && let Some(link) = cell.hyperlink()
+            for r in 0..use_rows {
+                let line = Line(top_line + r as i32);
+                let row = term.grid_mut().row_mut(line);
+                if let Some(extra) = row.extra.as_ref()
+                    && !extra.images.is_empty()
                 {
-                    let uri = link.uri();
-                    if let Some((placement, image_col, image_row)) = graphics::cell_of(uri) {
-                        cache.image_cells.push((row, col, placement, image_col, image_row));
-                        continue;
-                    }
-                    if let Some((id, part)) = commands::cell_of(uri)
-                        && part != commands::Part::Left
-                    {
-                        match cache.marked.last_mut() {
-                            Some(last) if last.0 == id => last.2 = row,
-                            _ => cache.marked.push((id, row, row)),
-                        }
-                    }
-                }
-                let flags = cell.flags;
-                if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                let wide = flags.contains(Flags::WIDE_CHAR);
-                let width = if wide { 2 } else { 1 };
-
-                let fg_raw =
-                    if flags.contains(Flags::BOLD) && draw_bold_bright { palette::brighten(cell.fg) } else { cell.fg };
-                let (fg, bg) = if flags.contains(Flags::INVERSE) { (cell.bg, fg_raw) } else { (fg_raw, cell.bg) };
-                let selected = content.selection.is_some_and(|s| s.contains(indexed.point));
-                let mut fg_color = cache.palette.resolve(fg);
-                if flags.contains(Flags::DIM) {
-                    fg_color.a *= 0.6;
-                }
-                let default_bg = palette::bare(bg);
-                if on_match.as_ref().is_some_and(|m| m.contains(&indexed.point)) {
-                    push_background(&mut cache.backgrounds, row, col, width, accent);
-                    fg_color = default_bg_hsla;
-                } else if selected {
-                    let wash = selection_bg.unwrap_or(Hsla { a: WASH, ..ink });
-                    push_background(&mut cache.backgrounds, row, col, width, wash);
-                    if let Some(color) = selection_fg {
-                        fg_color = color;
-                    } else {
-                        let text = cache.palette.rgb(fg);
-                        let seen = palette::selected(text, behind, ink_rgb, selected_on);
-                        if seen != text {
-                            fg_color = Hsla { a: fg_color.a, ..seen.hsla() };
-                        }
-                    }
-                } else if !default_bg {
-                    let bg_color = cache.palette.resolve(bg);
-                    push_background(&mut cache.backgrounds, row, col, width, bg_color);
-                }
-
-                let underline = if flags.intersects(Flags::ALL_UNDERLINES) {
-                    if flags.contains(Flags::UNDERCURL) {
-                        Line::Curl
-                    } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
-                        Line::Double
-                    } else {
-                        Line::Single
-                    }
-                } else {
-                    Line::None
-                };
-                let strike = flags.contains(Flags::STRIKEOUT);
-                let has_zerowidth = cell.extra.is_some() && cell.zerowidth().is_some();
-                let shape = if !cell.c.is_ascii() && !wide && !flags.contains(Flags::HIDDEN) && !has_zerowidth {
-                    blocks::shape(cell.c)
-                } else {
-                    None
-                };
-                if let Some(shape) = shape {
-                    push_block(&mut cache.block_cells, row, col, shape, fg_color);
-                }
-                let c = if shape.is_some() { ' ' } else { cell.c };
-                let hidden = flags.contains(Flags::HIDDEN);
-                let blank = (c == ' ' || c == '\0' || hidden) && underline == Line::None && !strike;
-                if blank {
-                    if let Some(r) = run.as_mut() {
-                        let plain = r.style.underline == Line::None && !r.style.strike;
-                        if r.row == row && r.col + r.cells == col && plain {
-                            cache.run_text.push(' ');
-                            r.text_len += 1;
-                            r.cells += width;
+                    any_images = true;
+                    for &(col_u16, ic) in &extra.images {
+                        let col = col_u16 as usize;
+                        if col >= use_cols {
                             continue;
                         }
+                        raw_img_runs.push((ic.placement, r, col, 1, ic.col, ic.row));
                     }
-                    if let Some(done) = run.take() {
-                        finish(&mut cache.runs, &mut cache.run_text, done);
-                    }
+                }
+                if !full_repack && !row.dirty {
                     continue;
                 }
+                row.dirty = false;
+                let fills = &mut cache.row_fills[r];
+                let overlays = &mut cache.row_overlays[r];
+                fills.clear();
+                overlays.clear();
 
-                if let Some(hasher) = lag_hasher.as_mut() {
-                    use std::hash::Hash;
-                    (row, col, c).hash(hasher);
-                }
+                let row_y0 = (origin_px[1] + r as f32 * cell_px[1]).round();
+                let row_y1 = (origin_px[1] + (r + 1) as f32 * cell_px[1]).round();
+                let row_base = r * cols;
+                let row_sel = selection.filter(|sr| line >= sr.start.line && line <= sr.end.line);
 
-                let underline_color = if underline != Line::None && cell.extra.is_some() {
-                    cell.underline_color().map(|color| cache.palette.resolve(color))
-                } else {
-                    None
-                };
-                let style = RunStyle {
-                    fg: fg_color,
-                    bold: flags.contains(Flags::BOLD),
-                    italic: flags.contains(Flags::ITALIC),
-                    underline,
-                    underline_color,
-                    strike,
-                };
+                let mut c = 0usize;
+                while c < use_cols {
+                    let cell = row.cells[c];
+                    let flags = cell.flags;
 
-                // Record plain single-cell ASCII directly without shaping when ligatures are disabled.
-                if !ligatures && !wide && !has_zerowidth && c.is_ascii() {
-                    if let Some(done) = run.take() {
-                        finish(&mut cache.runs, &mut cache.run_text, done);
+                    // Determine drawn fg/bg respecting bold-as-bright, inverse, and selection.
+                    let mut fg_p = cell.fg;
+                    let mut bg_p = cell.bg;
+                    if bold_bright && flags.contains(Flags::BOLD) {
+                        fg_p = brighten_packed(fg_p);
                     }
-                    let face_idx = face_index(style.bold, style.italic);
-                    push_decorations(
-                        cache.fonts.as_ref().unwrap(),
-                        &mut cache.underlines,
-                        &mut cache.strikes,
-                        origin,
-                        cell_width,
-                        cell_height,
-                        row,
-                        col,
-                        1,
-                        face_idx,
-                        &style,
-                        thickness,
-                    );
-                    let byte = c as u8;
-                    if !hidden && (ASCII_FIRST..=0x7e).contains(&byte) {
-                        let font_cache = cache.fonts.as_mut().unwrap();
-                        match font_cache.ascii_glyph(face_idx, byte, window.text_system()) {
-                            AsciiSlot::Direct { font_id, glyph_id, x, y } => {
-                                cache.glyphs.push(CachedGlyph {
-                                    origin: point(
-                                        origin.x + cell_width * col as f32 + x,
-                                        origin.y + cell_height * row as f32 + y,
-                                    ),
-                                    font_id,
-                                    glyph_id,
-                                    color: style.fg,
-                                    is_emoji: false,
-                                });
-                            },
-                            AsciiSlot::Complex | AsciiSlot::Unknown => {
-                                let text_start = cache.run_text.len();
-                                cache.run_text.push(c);
-                                cache.runs.push(Run {
-                                    row,
-                                    col,
-                                    cells: 1,
-                                    text_start,
-                                    text_len: cache.run_text.len() - text_start,
-                                    style,
-                                    ascii_only: false,
-                                });
-                            },
+                    if flags.contains(Flags::INVERSE) {
+                        std::mem::swap(&mut fg_p, &mut bg_p);
+                    }
+
+                    let is_sel = row_sel.is_some_and(|sr| sr.contains(GridPoint::new(line, Column(c))));
+                    let alpha_u8: u8 = if flags.contains(Flags::DIM) { 153 } else { 255 };
+                    let bg_u32 = if is_sel {
+                        sel_bg_u32
+                    } else if bg_p.is_default_bg() {
+                        0
+                    } else {
+                        cache.palette.resolve_packed_u32(bg_p, 255)
+                    };
+                    let fg_u32 = if is_sel {
+                        if let Some(ov) = sel_fg_override {
+                            (ov & 0x00ff_ffff) | (u32::from(alpha_u8) << 24)
+                        } else {
+                            let fg_rgb = cache.palette.resolve_packed_rgb(fg_p);
+                            let picked = palette::selected(fg_rgb, behind, ink, sel_on);
+                            pack_rgba_u8(picked.0, picked.1, picked.2, alpha_u8)
+                        }
+                    } else {
+                        cache.palette.resolve_packed_u32(fg_p, alpha_u8)
+                    };
+
+                    let ul_kind = underline_bits(flags);
+                    let ul_u32 = if ul_kind != 0 {
+                        row.underline_color(c)
+                            .map(|uc| cache.palette.resolve_packed_u32(uc, alpha_u8))
+                            .unwrap_or(fg_u32)
+                    } else {
+                        0
+                    };
+                    let mut gflags = ul_kind;
+                    if flags.contains(Flags::STRIKEOUT) {
+                        gflags |= 8;
+                    }
+
+                    if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                        || flags.contains(Flags::HIDDEN)
+                        || cell.c == b' ' as u32
+                        || cell.c == 0
+                    {
+                        gpu_cells[row_base + c] =
+                            GpuCell { fg: fg_u32, bg: bg_u32, ul: ul_u32, flags: gflags, ..GpuCell::default() };
+                        c += 1;
+                        continue;
+                    }
+
+                    let face_slot =
+                        usize::from(flags.contains(Flags::BOLD)) | (usize::from(flags.contains(Flags::ITALIC)) << 1);
+
+                    // Fast path: printable ASCII.
+                    if (u32::from(ASCII_FIRST)..=0x7e).contains(&cell.c)
+                        && (cell.extra_flags & extra_flag::ZEROWIDTH == 0)
+                    {
+                        let glyph = fonts.ascii_glyph(face_slot, cell.c as u8);
+                        gpu_cells[row_base + c] = make_gpu_cell(fg_u32, bg_u32, ul_u32, gflags, glyph, baseline_px);
+                        c += 1;
+                        continue;
+                    }
+
+                    let ch = cell.ch();
+
+                    // Seamless pixel-snapped Unicode block elements (U+2580..=U+259F).
+                    if let Some(shape) = blocks::shape(ch) {
+                        gpu_cells[row_base + c] =
+                            GpuCell { fg: fg_u32, bg: bg_u32, ul: ul_u32, flags: gflags, ..GpuCell::default() };
+                        let mut span_end = c + 1;
+                        if shape.spans_width() {
+                            while span_end < use_cols {
+                                let nc = row.cells[span_end];
+                                if nc.c != cell.c || nc.fg != cell.fg || nc.bg != cell.bg || nc.flags != flags {
+                                    break;
+                                }
+                                let nsel =
+                                    row_sel.is_some_and(|sr| sr.contains(GridPoint::new(line, Column(span_end))));
+                                if nsel != is_sel {
+                                    break;
+                                }
+                                gpu_cells[row_base + span_end] =
+                                    GpuCell { fg: fg_u32, bg: bg_u32, ul: ul_u32, flags: gflags, ..GpuCell::default() };
+                                span_end += 1;
+                            }
+                        }
+                        let x0 = (origin_px[0] + c as f32 * cell_px[0]).round();
+                        let x1 = (origin_px[0] + span_end as f32 * cell_px[0]).round();
+                        let rect_log = Bounds::from_corners(
+                            point(px(x0 / scale), px(row_y0 / scale)),
+                            point(px(x1 / scale), px(row_y1 / scale)),
+                        );
+                        let cov_a = ((f32::from(alpha_u8) * shape.cover).round() as u32).min(255);
+                        let fill_c = (fg_u32 & 0x00ff_ffff) | (cov_a << 24);
+                        for part in shape.rects(rect_log, scale) {
+                            let px0 = (part.left().0 * scale).round();
+                            let py0 = (part.top().0 * scale).round();
+                            let px1 = (part.right().0 * scale).round();
+                            let py1 = (part.bottom().0 * scale).round();
+                            fills.push(GpuQuad {
+                                rect: [px0, py0, px1 - px0, py1 - py0],
+                                clip: pane_clip,
+                                color: fill_c,
+                                kind: quad_kind::RECT,
+                                flags: wflag,
+                                ..GpuQuad::default()
+                            });
+                        }
+                        c = span_end;
+                        continue;
+                    }
+
+                    // General Unicode / wide CJK / emoji / combining characters.
+                    if flags.contains(Flags::WIDE_CHAR) {
+                        gflags |= 64;
+                    }
+                    let glyph = fonts.char_glyph(face_slot, ch, font_size_px);
+                    gpu_cells[row_base + c] = make_gpu_cell(fg_u32, bg_u32, ul_u32, gflags, glyph, baseline_px);
+                    if let Some(zw) = row.zerowidth(c) {
+                        let cx = (origin_px[0] + c as f32 * cell_px[0]).round();
+                        for &zch in zw {
+                            let zg = fonts.char_glyph(face_slot, zch, font_size_px);
+                            push_atlas_quad(overlays, cx, row_y0 + baseline_px, zg, fg_u32, pane_clip, wflag);
                         }
                     }
+                    c += 1;
+                }
+
+                // Selective ligature shaping pass (only on same-style ASCII runs containing punctuation pairs etc.).
+                if ligatures_on {
+                    let occ = (row.occ as usize).min(use_cols);
+                    let mut col = 0usize;
+                    while col < occ {
+                        let first = row.cells[col];
+                        if !(u32::from(ASCII_FIRST)..=0x7e).contains(&first.c)
+                            || first.flags.contains(Flags::HIDDEN)
+                            || first.extra_flags & extra_flag::ZEROWIDTH != 0
+                        {
+                            col += 1;
+                            continue;
+                        }
+                        let face_bits = first.flags & (Flags::BOLD | Flags::ITALIC);
+                        let start = col;
+                        ascii_run_buf.clear();
+                        while col < occ {
+                            let cur = row.cells[col];
+                            if !(u32::from(ASCII_FIRST)..=0x7e).contains(&cur.c)
+                                || (cur.flags & (Flags::BOLD | Flags::ITALIC)) != face_bits
+                                || cur.flags.contains(Flags::HIDDEN)
+                                || cur.extra_flags & extra_flag::ZEROWIDTH != 0
+                            {
+                                break;
+                            }
+                            ascii_run_buf.push(cur.c as u8);
+                            col += 1;
+                        }
+                        if ascii_run_buf.len() >= 2 && may_have_ligature(&ascii_run_buf) {
+                            // Verify the run shares one foreground color on the GPU (or recolor per cluster!).
+                            let face_slot = usize::from(face_bits.contains(Flags::BOLD))
+                                | (usize::from(face_bits.contains(Flags::ITALIC)) << 1);
+                            let run_str = std::str::from_utf8(&ascii_run_buf).unwrap_or("");
+                            let shaped = fonts.shape_grid_run(face_slot, run_str, font_size_px);
+                            let mut has_diff = shaped.len() != ascii_run_buf.len();
+                            if !has_diff {
+                                for (k, sg) in shaped.iter().enumerate() {
+                                    let base = fonts.ascii_glyph(face_slot, ascii_run_buf[k]);
+                                    if sg.glyph.uv != base.uv {
+                                        has_diff = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if has_diff {
+                                // Clear direct `has_glyph` bit in SSBO and emit exact shaped ligature glyphs.
+                                let run_x = (origin_px[0] + start as f32 * cell_px[0]).round();
+                                for k in 0..ascii_run_buf.len() {
+                                    gpu_cells[row_base + start + k].flags &= !32;
+                                }
+                                for sg in shaped {
+                                    let cl = (sg.cluster as usize).min(ascii_run_buf.len() - 1);
+                                    let fg_c = gpu_cells[row_base + start + cl].fg;
+                                    push_atlas_quad(
+                                        overlays,
+                                        (run_x + sg.x_px).round(),
+                                        (row_y0 + baseline_px + sg.y_px).round(),
+                                        sg.glyph,
+                                        fg_c,
+                                        pane_clip,
+                                        wflag,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // If rasterizing above overflowed and cleared the atlas, mark `atlas_reset_gen` different
+        // so next call (or immediate pass) refreshes cleanly.
+        if cache.atlas_reset_gen != fonts.atlas_reset_gen {
+            cache.atlas_reset_gen = fonts.atlas_reset_gen;
+        }
+
+        // Coalesce visible Kitty inline images horizontally then vertically (O(N)).
+        cache.images.clear();
+        if any_images && let Ok(store) = terminal.images.lock() {
+            raw_img_runs.sort_unstable_by_key(|&(p, r, c, _, _, _)| (p, r, c));
+            let mut h_runs: Vec<(u32, usize, usize, usize, u16, u16)> = Vec::new();
+            for item in raw_img_runs {
+                if let Some(last) = h_runs.last_mut()
+                    && last.0 == item.0
+                    && last.1 == item.1
+                    && last.2 + last.3 == item.2
+                    && last.4 + last.3 as u16 == item.4
+                    && last.5 == item.5
+                {
+                    last.3 += 1;
+                } else {
+                    h_runs.push(item);
+                }
+            }
+            // Merge vertically adjacent identical-span slices via hash map.
+            struct Strip {
+                placement: u32,
+                r0: usize,
+                rows: usize,
+                c0: usize,
+                cols: usize,
+                ic0: u16,
+                ir0: u16,
+            }
+            let mut strips: Vec<Strip> = Vec::new();
+            let mut open: HashMap<(u32, usize, usize, u16), usize> = HashMap::new();
+            for (p, r, c, w, ic, ir) in h_runs {
+                let key = (p, c, w, ic);
+                if let Some(&idx) = open.get(&key) {
+                    let s = &mut strips[idx];
+                    if s.r0 + s.rows == r && s.ir0 + s.rows as u16 == ir {
+                        s.rows += 1;
+                        continue;
+                    }
+                }
+                let idx = strips.len();
+                strips.push(Strip { placement: p, r0: r, rows: 1, c0: c, cols: w, ic0: ic, ir0: ir });
+                open.insert(key, idx);
+            }
+            for s in strips {
+                let Some(pl) = store.placement(s.placement) else { continue };
+                let (ew, eh) = (pl.extent.0.max(0.01), pl.extent.1.max(0.01));
+                let full_x = origin_px[0] + (s.c0 as f32 - f32::from(s.ic0)) * cell_px[0];
+                let full_y = origin_px[1] + (s.r0 as f32 - f32::from(s.ir0)) * cell_px[1];
+                let full_w = ew * cell_px[0];
+                let full_h = eh * cell_px[1];
+                let clip_x0 = (origin_px[0] + s.c0 as f32 * cell_px[0]).max(pane_clip[0]);
+                let clip_y0 = (origin_px[1] + s.r0 as f32 * cell_px[1]).max(pane_clip[1]);
+                let clip_x1 = (origin_px[0] + (s.c0 + s.cols) as f32 * cell_px[0]).min(pane_clip[2]);
+                let clip_y1 = (origin_px[1] + (s.r0 + s.rows) as f32 * cell_px[1]).min(pane_clip[3]);
+                if clip_x1 > clip_x0 && clip_y1 > clip_y0 {
+                    cache.images.push(ImageDraw {
+                        image: pl.image.render.clone(),
+                        rect: [full_x, full_y, full_w, full_h],
+                        clip: [clip_x0, clip_y0, clip_x1, clip_y1],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        opacity: 1.0,
+                        apply_win_clip: params.win_clip,
+                    });
+                }
+            }
+        }
+
+        // Rebuild OSC 133 command gutter mark pills (zero work if shell never sent OSC 133).
+        cache.pills.clear();
+        cache.mark_spots.clear();
+        if terminal.has_commands() && !term.mode().contains(TermMode::ALT_SCREEN) {
+            let log = terminal.commands.lock().unwrap();
+            let ui = config.ui();
+            let accent = config.accent();
+            let gutter_w_log = (origin_log.x.0 - params.bounds_logical.origin.x.0).max(0.0);
+            let pill_w_px = (2.5 * scale).round().max(2.0);
+            let pill_x_px = (pane_px[0] + ((gutter_w_log * scale) - pill_w_px) * 0.5).max(pane_px[0] + 1.0);
+            let mut r = 0usize;
+            while r < use_rows {
+                let line = Line(top_line + r as i32);
+                if let Some(id) = commands::owner(&term, line) {
+                    let start_r = r;
+                    while r + 1 < use_rows && commands::owner(&term, Line(top_line + (r + 1) as i32)) == Some(id) {
+                        r += 1;
+                    }
+                    let y0_log = origin_log.y.0 + start_r as f32 * metrics.cell_height;
+                    let h_log = (r - start_r + 1) as f32 * metrics.cell_height;
+                    cache.mark_spots.push(MarkSpot {
+                        id,
+                        row: start_r,
+                        bounds: Bounds::new(
+                            point(params.bounds_logical.origin.x, px(y0_log)),
+                            size(px(gutter_w_log.max(8.0)), px(h_log)),
+                        ),
+                    });
+                    if gutter_w_log >= 4.0 {
+                        let hovered = params.hovered_mark == Some(id);
+                        let status = log.get(id).map(|cmd| cmd.status());
+                        let color = match status {
+                            Some(Status::Running) => accent.opacity(if hovered { 1.0 } else { 0.85 }),
+                            Some(Status::Ended(Some(code))) if code != 0 => {
+                                config.colors.normal.red.hsla().opacity(if hovered { 1.0 } else { 0.78 })
+                            },
+                            Some(Status::Ended(_)) => ui.text.opacity(if hovered { 0.72 } else { 0.25 }),
+                            _ => ui.text.opacity(if hovered { 0.6 } else { 0.16 }),
+                        };
+                        let inset = (3.0 * scale).min(cell_px[1] * 0.2);
+                        let py0 = (origin_px[1] + start_r as f32 * cell_px[1] + inset).round();
+                        let py1 = (origin_px[1] + (r + 1) as f32 * cell_px[1] - inset).round();
+                        if py1 > py0 {
+                            cache.pills.push(GpuQuad {
+                                rect: [pill_x_px, py0, pill_w_px, py1 - py0],
+                                clip: pane_clip,
+                                color: color.pack_u32(),
+                                kind: quad_kind::RECT,
+                                flags: wflag,
+                                p0: pill_w_px * 0.5,
+                                ..GpuQuad::default()
+                            });
+                        }
+                    }
+                }
+                r += 1;
+            }
+        }
+
+        // Search match highlight rectangles.
+        cache.search_rects.clear();
+        if !params.search_matches.is_empty() {
+            let accent = config.accent();
+            let normal_c = accent.opacity(0.28).pack_u32();
+            let cur_c = accent.opacity(0.62).pack_u32();
+            let bot_line = top_line + use_rows as i32 - 1;
+            for (idx, m) in params.search_matches.iter().enumerate() {
+                let s = *m.start();
+                let e = *m.end();
+                if e.line.0 < top_line || s.line.0 > bot_line {
                     continue;
                 }
-
-                let continues = run.as_ref().is_some_and(|r| {
-                    r.row == row && r.col + r.cells == col && r.style == style && !wide && !has_zerowidth
-                });
-                if !continues {
-                    if let Some(done) = run.take() {
-                        finish(&mut cache.runs, &mut cache.run_text, done);
-                    }
-                    let text_start = cache.run_text.len();
-                    run = Some(Run { row, col, cells: 0, text_start, text_len: 0, style, ascii_only: true });
-                }
-                let current = run.as_mut().unwrap();
-                let ch = if hidden || c == '\0' { ' ' } else { c };
-                let before_len = cache.run_text.len();
-                cache.run_text.push(ch);
-                if !ch.is_ascii() || has_zerowidth || wide {
-                    current.ascii_only = false;
-                }
-                if has_zerowidth && !hidden {
-                    for &extra in cell.zerowidth().into_iter().flatten() {
-                        cache.run_text.push(extra);
-                    }
-                }
-                current.text_len += cache.run_text.len() - before_len;
-                current.cells += width;
-                if wide || has_zerowidth {
-                    finish(&mut cache.runs, &mut cache.run_text, run.take().unwrap());
-                }
-            }
-            if let Some(done) = run.take() {
-                finish(&mut cache.runs, &mut cache.run_text, done);
-            }
-
-            let cursor_point = content.cursor.point;
-            let row = cursor_point.line.0 + offset;
-            let shape = content.cursor.shape;
-            let visible = shape != CursorShape::Hidden
-                && row >= 0
-                && (row as usize) < rows
-                && content.mode.contains(TermMode::SHOW_CURSOR);
-            cursor = visible.then(|| {
-                let under = &term.grid()[cursor_point];
-                let wide = under.flags.contains(Flags::WIDE_CHAR);
-                (row as usize, cursor_point.column.0, if wide { 2 } else { 1 }, shape, under.c, under.flags)
-            });
-
-            if has_commands && !cache.marked.is_empty() {
-                let log = terminal.commands.lock().unwrap();
-                for &(id, first, last) in &cache.marked {
-                    let Some(command) = log.get(id) else { continue };
-                    let hovered = self.hovered_mark == Some(id);
-                    let color = match command.status() {
-                        Status::Typed => continue,
-                        Status::Running => accent,
-                        Status::Ended(_) if command.failed() => colors.normal.red.hsla(),
-                        Status::Ended(_) => ink.opacity(if hovered { 0.7 } else { 0.3 }),
-                    };
-                    cache.commands.push((id, first, last, color));
+                let col_c = if params.search_current == Some(idx) { cur_c } else { normal_c };
+                let l0 = s.line.0.max(top_line);
+                let l1 = e.line.0.min(bot_line);
+                for l in l0..=l1 {
+                    let row_i = (l - top_line) as usize;
+                    let c0 = if l == s.line.0 { s.column.0.min(use_cols - 1) } else { 0 };
+                    let c1 = if l == e.line.0 { e.column.0.min(use_cols - 1) } else { use_cols - 1 };
+                    let x0 = (origin_px[0] + c0 as f32 * cell_px[0]).round();
+                    let x1 = (origin_px[0] + (c1 + 1) as f32 * cell_px[0]).round();
+                    let y0 = (origin_px[1] + row_i as f32 * cell_px[1]).round();
+                    let y1 = (origin_px[1] + (row_i + 1) as f32 * cell_px[1]).round();
+                    cache.search_rects.push(GpuQuad {
+                        rect: [x0, y0, x1 - x0, y1 - y0],
+                        clip: pane_clip,
+                        color: col_c,
+                        kind: quad_kind::RECT,
+                        flags: wflag,
+                        p0: (2.0 * scale).round(),
+                        ..GpuQuad::default()
+                    });
                 }
             }
         }
 
-        if let Some(mut hasher) = lag_hasher {
-            use std::hash::{Hash, Hasher};
-            cursor.map(|(row, col, ..)| (row, col)).hash(&mut hasher);
-            cache.lag_content = Some(hasher.finish());
-        } else {
-            cache.lag_content = None;
-        }
-
-        cache.rects.clear();
-        for &(row, col, cells, color) in &cache.backgrounds {
-            cache.rects.push((cell_bounds(col, row, cells), color));
-        }
-        cache.search_rects.clear();
-        for &(row, col, cells, color) in &cache.found {
-            cache.search_rects.push((cell_bounds(col, row, cells), color));
-        }
-
-        let strip = origin.x - bounds.origin.x;
-        cache.pills.clear();
-        let mut spots = self.marks.borrow_mut();
-        spots.clear();
-        if strip >= px(4.) {
-            for &(id, first, last, color) in &cache.commands {
-                let lines = cell_bounds(0, first, 1).union(&cell_bounds(0, last, 1));
-                let width = px(if self.hovered_mark == Some(id) { 5. } else { 3. }).min(strip - px(1.));
-                let inset = (cell_height * 0.18).round();
-                let left = snap(bounds.origin.x + (strip - width) / 2., scale);
-                let pill = Bounds::from_corners(
-                    point(left, lines.top() + inset),
-                    point(snap(left + width, scale), lines.bottom() - inset),
-                );
-                cache.pills.push((pill, color));
-                let spot = Bounds::from_corners(point(bounds.origin.x, lines.top()), point(origin.x, lines.bottom()));
-                spots.push(MarkSpot { id, row: first, bounds: spot });
-            }
-        }
-        drop(spots);
-
-        cache.fills.clear();
-        for &(row, col, cells, shape, color) in &cache.block_cells {
-            let color = color.opacity(shape.cover);
-            cache.fills.extend(shape.rects(cell_bounds(col, row, cells), scale).map(|rect| (rect, color)));
-        }
-
-        // Coalesce contiguous image cells horizontally, then vertically (O(N) via HashMap for big images).
-        cache.pieces.clear();
-        for &(row, col, placement, image_col, image_row) in &cache.image_cells {
-            if let Some(p) = cache.pieces.last_mut()
-                && (p.0, p.3, p.4, p.6) == (row, 1, placement, image_row)
-                && p.1 + p.2 == col
-                && p.5 + p.2 == image_col
+        // Snapshot cursor cell info for zero-lock blink/glide redraws.
+        let cstyle = term.cursor_style();
+        let cpt = term.cursor.point;
+        let vis_row = cpt.line.0 + offset as i32;
+        cache.cursor_info = if cstyle.shape != CursorShape::Hidden && vis_row >= 0 && (vis_row as usize) < use_rows {
+            let row_i = vis_row as usize;
+            let col_i = cpt.column.0.min(use_cols.saturating_sub(1));
+            let cell = term.grid().row(cpt.line).cells[col_i];
+            let ch = cell.ch();
+            let face_slot =
+                usize::from(cell.flags.contains(Flags::BOLD)) | (usize::from(cell.flags.contains(Flags::ITALIC)) << 1);
+            let block = blocks::shape(ch);
+            let glyph = if block.is_none()
+                && !cell.flags.contains(Flags::HIDDEN)
+                && !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                && ch != ' '
+                && ch != '\0'
             {
-                p.2 += 1;
-                continue;
-            }
-            cache.pieces.push((row, col, 1, 1, placement, image_col, image_row));
-        }
-        cache.blocks.clear();
-        if cache.pieces.len() > 8 {
-            cache.block_index.clear();
-            for &piece in &cache.pieces {
-                let key = (piece.1, piece.2, piece.4, piece.5);
-                if let Some(&idx) = cache.block_index.get(&key) {
-                    let b = &mut cache.blocks[idx];
-                    if b.0 + b.3 == piece.0 && b.6 + b.3 == piece.6 {
-                        b.3 += 1;
-                        continue;
-                    }
+                if (u32::from(ASCII_FIRST)..=0x7e).contains(&cell.c) {
+                    Some(fonts.ascii_glyph(face_slot, cell.c as u8))
+                } else {
+                    Some(fonts.char_glyph(face_slot, ch, font_size_px))
                 }
-                let idx = cache.blocks.len();
-                cache.blocks.push(piece);
-                cache.block_index.insert(key, idx);
-            }
+            } else {
+                None
+            };
+            Some(CursorCellInfo {
+                col: col_i,
+                row: row_i,
+                shape: cstyle.shape,
+                blinking: cstyle.blinking,
+                wide: cell.flags.contains(Flags::WIDE_CHAR),
+                ch,
+                face_slot,
+                block,
+                glyph,
+            })
         } else {
-            for &piece in &cache.pieces {
-                let above = cache.blocks.iter_mut().find(|b| {
-                    (b.1, b.2, b.4, b.5) == (piece.1, piece.2, piece.4, piece.5)
-                        && b.0 + b.3 == piece.0
-                        && b.6 + b.3 == piece.6
-                });
-                match above {
-                    Some(block) => block.3 += 1,
-                    None => cache.blocks.push(piece),
-                }
-            }
-        }
-        cache.images.clear();
-        if !cache.blocks.is_empty() {
-            let terminal = self.terminal.read(cx);
-            let store = terminal.images.lock().unwrap();
-            for &(row, col, width, height, placement, image_col, image_row) in &cache.blocks {
-                let Some(placement) = store.placement(placement) else { continue };
-                let cell_origin = |col: f32, row: f32| point(origin.x + cell_width * col, origin.y + cell_height * row);
-                cache.images.push(ImageLayout {
-                    clip: Bounds::new(
-                        cell_origin(col as f32, row as f32),
-                        size(cell_width * width as f32, cell_height * height as f32),
-                    ),
-                    bounds: Bounds::new(
-                        cell_origin(col as f32 - image_col as f32, row as f32 - image_row as f32),
-                        size(cell_width * placement.extent.0, cell_height * placement.extent.1),
-                    ),
-                    image: placement.image.render.clone(),
-                });
-            }
+            None
+        };
+
+        #[cfg(feature = "lag")]
+        if crate::lag::enabled() {
+            cache.content_hash = term.content_hash();
         }
 
-        // Convert buffered runs (when ligatures are enabled, or non-ASCII / wide / combining cells)
-        // into flat `CachedGlyph` entries without retaining 2.9 KiB `ShapedLine` structs.
-        let text_system = window.text_system();
-        let font_cache = cache.fonts.as_mut().unwrap();
-        for run in &cache.runs {
-            let text = &cache.run_text[run.text_start..run.text_start + run.text_len];
-            let face_idx = face_index(run.style.bold, run.style.italic);
-            push_decorations(
-                font_cache,
-                &mut cache.underlines,
-                &mut cache.strikes,
-                origin,
-                cell_width,
-                cell_height,
-                run.row,
-                run.col,
-                run.cells,
-                face_idx,
-                &run.style,
-                thickness,
-            );
-            let can_direct_ascii = run.ascii_only && (!ligatures || !may_have_ligature(text.as_bytes()));
-            let mut emitted_direct = false;
-            if can_direct_ascii {
-                let start_len = cache.glyphs.len();
-                emitted_direct = true;
-                let row_y = origin.y + cell_height * run.row as f32;
-                for (offset, &byte) in text.as_bytes().iter().enumerate() {
-                    if byte == b' ' {
-                        continue;
+        cache.term_gen = term_gen;
+        cache.config_gen = config_gen;
+        cache.search_key = search_key;
+        cache.hovered_mark = params.hovered_mark;
+        cache.cols = cols;
+        cache.rows = rows;
+        cache.origin_px = origin_px;
+        cache.cell_px = cell_px;
+        cache.had_selection = has_sel;
+        cache.display_offset = offset;
+    } else {
+        // Ensure SSBO stays mapped/valid (zero writes!).
+        let _ = renderer.pane_cells_mut(params.pane_id, total_cells)?;
+    }
+
+    // 1) Pane ground quad (OSC 11 pane-specific background override).
+    let g_start = quads.len() as u32;
+    if let Some(ground_c) = cache.ground {
+        quads.push(GpuQuad {
+            rect: pane_px,
+            clip: pane_clip,
+            color: ground_c,
+            kind: quad_kind::RECT,
+            flags: wflag,
+            ..GpuQuad::default()
+        });
+    }
+    let ground_quads = g_start..quads.len() as u32;
+
+    // 2) Pre-fg quads: gutter pills, search match highlights, seamless block elements.
+    let pre_start = quads.len() as u32;
+    quads.extend_from_slice(&cache.pills);
+    quads.extend_from_slice(&cache.search_rects);
+    for row_f in &cache.row_fills {
+        quads.extend_from_slice(row_f);
+    }
+    let pre_fg_quads = pre_start..quads.len() as u32;
+
+    // 3) Post-fg quads: shaped ligature & combining-mark glyphs, hovered link underlines, IME preedit, cursor, inactive dim.
+    let post_start = quads.len() as u32;
+    for row_o in &cache.row_overlays {
+        quads.extend_from_slice(row_o);
+    }
+
+    // Hovered URL / file link underline.
+    if !params.hovered_link.is_empty() {
+        let link_c = config.accent().opacity(0.9).pack_u32();
+        let stroke = metrics.stroke_px.max(1.0);
+        for &(r, c, len) in params.hovered_link {
+            let x0 = (origin_px[0] + c as f32 * cell_px[0]).round();
+            let x1 = (origin_px[0] + (c + len) as f32 * cell_px[0]).round();
+            let y0 = (origin_px[1] + r as f32 * cell_px[1] + metrics.underline_y_px).round();
+            quads.push(GpuQuad {
+                rect: [x0, y0, x1 - x0, stroke],
+                clip: pane_clip,
+                color: link_c,
+                kind: quad_kind::RECT,
+                flags: wflag,
+                ..GpuQuad::default()
+            });
+        }
+    }
+
+    // IME preedit text rendered cleanly right at the cursor cell.
+    if let Some(preedit) = params.composing
+        && !preedit.is_empty()
+        && let Some(ci) = cache.cursor_info
+    {
+        let px0 = (origin_px[0] + ci.col as f32 * cell_px[0]).round();
+        let py0 = (origin_px[1] + ci.row as f32 * cell_px[1]).round();
+        let (glyphs, adv, _asc, _lh) = fonts.layout_ui_text(preedit, metrics.font_size_logical, scale);
+        let bw = adv.max(cell_px[0]);
+        let bg = config.colors.primary.background.hsla().opacity(0.96).pack_u32();
+        let fg = config.colors.primary.foreground.hsla().pack_u32();
+        let acc = config.accent().pack_u32();
+        quads.push(GpuQuad {
+            rect: [px0, py0, bw, cell_px[1]],
+            clip: pane_clip,
+            color: bg,
+            kind: quad_kind::RECT,
+            flags: wflag,
+            ..GpuQuad::default()
+        });
+        for sg in glyphs {
+            push_atlas_quad(quads, (px0 + sg.x_px).round(), py0 + metrics.baseline_px, sg.glyph, fg, pane_clip, wflag);
+        }
+        quads.push(GpuQuad {
+            rect: [px0, py0 + cell_px[1] - metrics.stroke_px.max(1.0), bw, metrics.stroke_px.max(1.0)],
+            clip: pane_clip,
+            color: acc,
+            kind: quad_kind::RECT,
+            flags: wflag,
+            ..GpuQuad::default()
+        });
+    }
+
+    // Cursor (smooth cubic glide + blink fade + 2-layer Gaussian warm glow).
+    let mut animating = false;
+    let mut drawn_cells: Option<(f32, f32)> = None;
+    let mut cursor_bounds_log: Option<Bounds<Pixels>> = None;
+    let mut cursor_cell_coord: Option<(usize, usize)> = None;
+    let mut moving = false;
+
+    if let Some(ci) = cache.cursor_info {
+        cursor_cell_coord = Some((ci.col, ci.row));
+        let target_c = (ci.col as f32, ci.row as f32);
+        let (pos_c, is_moving) = if params.focused && config.cursor.smooth {
+            motion.toward(target_c, params.now, Duration::from_millis(config.cursor.glide_time))
+        } else {
+            motion.reset();
+            (target_c, false)
+        };
+        moving = is_moving;
+        drawn_cells = Some(pos_c);
+        if is_moving {
+            animating = true;
+        }
+
+        let w_cells = if ci.wide { 2.0 } else { 1.0 };
+        let cx_px = origin_px[0] + pos_c.0 * cell_px[0];
+        let cy_px = origin_px[1] + pos_c.1 * cell_px[1];
+        let cw_px = cell_px[0] * w_cells;
+        let ch_px = cell_px[1];
+        cursor_bounds_log =
+            Some(Bounds::new(point(px(cx_px / scale), px(cy_px / scale)), size(px(cw_px / scale), px(ch_px / scale))));
+
+        let shape = if params.focused {
+            ci.shape
+        } else {
+            match config.cursor.unfocused {
+                Unfocused::Hollow => CursorShape::HollowBlock,
+                Unfocused::Same => ci.shape,
+                Unfocused::Hidden => CursorShape::Hidden,
+            }
+        };
+
+        if shape != CursorShape::Hidden {
+            let mut alpha = 1.0f32;
+            if params.focused && ci.blinking && config.cursor.blink {
+                let dim = config.cursor.blink_dim.clamp(0.0, 1.0);
+                let fade_ms = config.cursor.blink_fade;
+                if fade_ms == 0 {
+                    alpha = if params.cursor_on { 1.0 } else { dim };
+                } else {
+                    let elapsed = params.now.saturating_duration_since(params.blink_at).as_secs_f32() * 1000.0;
+                    let t = (elapsed / fade_ms as f32).clamp(0.0, 1.0);
+                    if t < 1.0 {
+                        animating = true;
                     }
-                    if !(ASCII_FIRST..=0x7e).contains(&byte) {
-                        emitted_direct = false;
-                        break;
-                    }
-                    match font_cache.ascii_glyph(face_idx, byte, text_system) {
-                        AsciiSlot::Direct { font_id, glyph_id, x, y } => {
-                            cache.glyphs.push(CachedGlyph {
-                                origin: point(origin.x + cell_width * (run.col + offset) as f32 + x, row_y + y),
-                                font_id,
-                                glyph_id,
-                                color: run.style.fg,
-                                is_emoji: false,
-                            });
-                        },
-                        AsciiSlot::Complex | AsciiSlot::Unknown => {
-                            emitted_direct = false;
-                            break;
-                        },
-                    }
-                }
-                if !emitted_direct {
-                    cache.glyphs.truncate(start_len);
+                    // Smoothstep ease across the fade window only; zero redraws while steady!
+                    let ease = t * t * (3.0 - 2.0 * t);
+                    alpha = if params.cursor_on { dim + (1.0 - dim) * ease } else { 1.0 - (1.0 - dim) * ease };
                 }
             }
-            if !emitted_direct {
-                let glyph_count = text.chars().count();
-                let advance = cell_width * (run.cells as f32 / glyph_count.max(1) as f32).max(1.);
-                let text_run = TextRun {
-                    len: text.len(),
-                    font: font_cache.faces[face_idx].clone(),
-                    color: run.style.fg,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let layout = text_system.layout_line(text, font_size, &[text_run], Some(advance));
-                let baseline_y = (cell_height - layout.ascent - layout.descent) / 2. + layout.ascent;
-                let row_x = origin.x + cell_width * run.col as f32;
-                let row_y = origin.y + cell_height * run.row as f32;
-                for shaped_run in &layout.runs {
-                    for glyph in &shaped_run.glyphs {
-                        cache.glyphs.push(CachedGlyph {
-                            origin: point(row_x + glyph.position.x, row_y + baseline_y + glyph.position.y),
-                            font_id: shaped_run.font_id,
-                            glyph_id: glyph.id,
-                            color: run.style.fg,
-                            is_emoji: glyph.is_emoji,
+
+            let cur_color = cache.cursor_color.opacity(alpha);
+            let stroke_px = config
+                .cursor
+                .thickness
+                .map(|t| (t * scale).round())
+                .unwrap_or_else(|| (ch_px / 9.0).round().max(1.5 * scale))
+                .min(cw_px)
+                .min(ch_px);
+            let round = |r: f32| if config.cursor.rounded { r * scale } else { 0.0 };
+            let lit = match shape {
+                CursorShape::Beam => [cx_px, cy_px, stroke_px, ch_px],
+                CursorShape::Underline => [cx_px, cy_px + ch_px - stroke_px, cw_px, stroke_px],
+                _ => [cx_px, cy_px, cw_px, ch_px],
+            };
+
+            if params.focused && config.cursor.glow && config.cursor.glow_strength > 0.0 {
+                let bright = config.cursor.glow_strength * alpha;
+                let far = config.cursor.glow_size;
+                for (strength, reach) in [(0.50f32, ch_px * 0.30), (0.30f32, ch_px * 1.20)] {
+                    let ga = (strength * bright).clamp(0.0, 1.0);
+                    if ga > 0.002 {
+                        quads.push(GpuQuad {
+                            rect: lit,
+                            clip: pane_clip,
+                            color: cache.cursor_color.opacity(ga).pack_u32(),
+                            kind: quad_kind::SHADOW,
+                            flags: wflag,
+                            p0: reach * far,
+                            p1: round(2.0),
+                            ..GpuQuad::default()
                         });
                     }
                 }
             }
-        }
 
-        cache.ground = ground.map(|c| c.hsla());
-        cache.behind = Some(behind);
-        cache.ink = ink;
-        cache.cursor_color = cursor_color;
-        cache.on_cursor = on_cursor;
-        cache.pointer = pointer;
-        cache.cursor = cursor;
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        _: &mut App,
-    ) {
-        let cache = self.cache.borrow();
-        if let Some(ground) = cache.ground {
-            window.paint_quad(fill(bounds, ground));
-        }
-        // Group non-overlapping batches into single layers so `BoundsTree::insert` runs once
-        // per layer instead of once per cell or styled run.
-        if !cache.rects.is_empty() || !cache.pills.is_empty() {
-            window.paint_layer(bounds, |window| {
-                for &(rect, color) in &cache.rects {
-                    window.paint_quad(fill(rect, color));
-                }
-                for &(pill, color) in &cache.pills {
-                    let radius = pill.size.width / 2.;
-                    window.paint_quad(quad(pill, radius, color, px(0.), transparent_black(), BorderStyle::default()));
-                }
-            });
-        }
-        if !cache.search_rects.is_empty() {
-            window.paint_layer(bounds, |window| {
-                for &(rect, color) in &cache.search_rects {
-                    window.paint_quad(fill(rect, color));
-                }
-            });
-        }
-        if !cache.images.is_empty() {
-            window.paint_layer(bounds, |window| {
-                for image in &cache.images {
-                    let _ =
-                        window.paint_image(image.clip, image.bounds, Corners::default(), image.image.clone(), 0, false);
-                }
-            });
-        }
-        if !cache.fills.is_empty() {
-            window.paint_layer(bounds, |window| {
-                for &(rect, color) in &cache.fills {
-                    window.paint_quad(fill(rect, color));
-                }
-            });
-        }
-        if !cache.glyphs.is_empty() || !cache.underlines.is_empty() || !cache.strikes.is_empty() {
-            let font_size = cache.font_size;
-            window.paint_layer(bounds, |window| {
-                for (origin, width, style) in &cache.underlines {
-                    window.paint_underline(*origin, *width, style);
-                }
-                for glyph in &cache.glyphs {
-                    if glyph.is_emoji {
-                        let _ = window.paint_emoji(glyph.origin, glyph.font_id, glyph.glyph_id, font_size);
-                    } else {
-                        let _ = window.paint_glyph(glyph.origin, glyph.font_id, glyph.glyph_id, font_size, glyph.color);
-                    }
-                }
-                for (origin, width, style) in &cache.strikes {
-                    window.paint_strikethrough(*origin, *width, style);
-                }
-            });
-        }
-    }
-}
-
-/// Overlay drawn over [`GridView`] for the cursor, IME preedit, hovered link underline,
-/// and mouse/keyboard input handling. Animates at display refresh rate without dirtying the grid.
-pub struct TerminalElement {
-    pub terminal: Entity<Terminal>,
-    pub view: Entity<TerminalView>,
-    pub focus: FocusHandle,
-    pub geometry: Rc<StdCell<Option<Geometry>>>,
-    pub cache: Rc<RefCell<GridCache>>,
-    /// Whether the window and this terminal have the keyboard.
-    pub focused: bool,
-    /// The blink's current half, and when it began.
-    pub cursor_on: bool,
-    pub blink_at: Instant,
-    pub motion: Rc<StdCell<Motion>>,
-    /// The cells of the link a click would follow: row, column, length.
-    pub link: Vec<(usize, usize, usize)>,
-    /// Text an input method is composing, shown at the cursor.
-    pub composing: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Line {
-    None,
-    Single,
-    Double,
-    Curl,
-}
-
-#[derive(Clone, PartialEq)]
-struct RunStyle {
-    fg: Hsla,
-    bold: bool,
-    italic: bool,
-    underline: Line,
-    underline_color: Option<Hsla>,
-    strike: bool,
-}
-
-/// Cells in a row that share a style, sliced out of `GridCache::run_text`.
-struct Run {
-    row: usize,
-    col: usize,
-    /// How many cells the text covers so far.
-    cells: usize,
-    text_start: usize,
-    text_len: usize,
-    style: RunStyle,
-    ascii_only: bool,
-}
-
-enum CursorGlyph {
-    Direct { font_id: FontId, glyph_id: GlyphId, offset: Point<Pixels>, color: Hsla, font_size: Pixels },
-    Shaped(Box<ShapedLine>),
-}
-
-struct CursorLayout {
-    bounds: Bounds<Pixels>,
-    shape: CursorShape,
-    color: Hsla,
-    /// The light the cursor gives off: how bright, and how far it reaches.
-    glow: Option<(f32, f32)>,
-    /// Its corners are round.
-    rounded: bool,
-    /// How thick a beam or an underline is.
-    stroke: Pixels,
-    /// The character under a block cursor, in the cursor's text color.
-    text: Option<CursorGlyph>,
-    /// A block element under a block cursor, in that color.
-    block: Option<(blocks::Shape, Hsla)>,
-}
-
-/// A part of an image, as far as its cells are on screen.
-struct ImageLayout {
-    /// The cells.
-    clip: Bounds<Pixels>,
-    /// The whole image, of which the cells show a part.
-    bounds: Bounds<Pixels>,
-    image: Arc<RenderImage>,
-}
-
-pub struct Layout {
-    hitbox: Hitbox,
-    cell: Size<Pixels>,
-    /// What is drawn over the text: the line under a link, IME preedit backing.
-    marks: Vec<(Bounds<Pixels>, Hsla)>,
-    composing: Option<(Point<Pixels>, ShapedLine)>,
-    cursor: Option<CursorLayout>,
-    pointer: CursorStyle,
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for TerminalElement {
-    type RequestLayoutState = ();
-    type PrepaintState = Layout;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let mut style = Style { position: Position::Absolute, ..Style::default() };
-        style.inset.top = px(0.).into();
-        style.inset.right = px(0.).into();
-        style.inset.bottom = px(0.).into();
-        style.inset.left = px(0.).into();
-        (window.request_layout(style, None, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Layout {
-        let overlay_started = Instant::now();
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let scale = window.scale_factor();
-        let config = cx.global::<Config>();
-        let accent = config.accent();
-
-        let mut cache = self.cache.borrow_mut();
-        let started = cache.rebuilt_started.take().unwrap_or(overlay_started);
-        let origin = cache.origin;
-        let cell = cache.cell;
-        let (cell_width, cell_height) = (cell.width, cell.height);
-        let font_size = cache.font_size;
-        let thickness = cache.thickness;
-        let behind = cache.behind.unwrap_or(config.colors.primary.background);
-        let ink = cache.ink;
-        let cursor_color = cache.cursor_color;
-        let on_cursor = cache.on_cursor;
-        let pointer = cache.pointer;
-        let content_hash = cache.lag_content;
-        let raw_cursor = cache.cursor;
-
-        let cell_bounds = |col: usize, row: usize, cells: usize| {
-            let x = |col: usize| snap(origin.x + cell_width * col as f32, scale);
-            let y = |row: usize| snap(origin.y + cell_height * row as f32, scale);
-            Bounds::from_corners(point(x(col), y(row)), point(x(col + cells), y(row + 1)))
-        };
-
-        let mut marks = Vec::with_capacity(self.link.len() + usize::from(self.composing.is_some()));
-        for &(row, col, len) in &self.link {
-            let cells = cell_bounds(col, row, len);
-            let line = Bounds::new(
-                point(cells.origin.x, cells.origin.y + cell_height - thickness - px(1.)),
-                size(cells.size.width, thickness),
-            );
-            marks.push((line, accent));
-        }
-
-        let cursor_info = raw_cursor.and_then(|(row, col, cells, mut shape, c, flags)| {
-            if !self.focused && shape != CursorShape::Hidden {
-                shape = match config.cursor.unfocused {
-                    Unfocused::Hollow => CursorShape::HollowBlock,
-                    Unfocused::Same => shape,
-                    Unfocused::Hidden => CursorShape::Hidden,
-                };
-            }
-            (shape != CursorShape::Hidden).then_some((row, col, cells, shape, c, flags))
-        });
-
-        let mut composing = None;
-        let mut composed = px(0.);
-        if let (Some(text), Some((row, col, ..))) = (&self.composing, cursor_info)
-            && let Some(font_cache) = cache.fonts.as_ref()
-        {
-            let run = TextRun {
-                len: text.len(),
-                font: font_cache.faces[0].clone(),
-                color: ink,
-                background_color: None,
-                underline: Some(UnderlineStyle { thickness, color: Some(accent), wavy: false }),
-                strikethrough: None,
-            };
-            let line = window.text_system().shape_line(text.clone().into(), font_size, &[run], None);
-            let at = cell_bounds(col, row, 1).origin;
-            composed = (line.width / cell_width).ceil() * cell_width;
-            marks.push((Bounds::new(at, size(composed, cell_height)), behind.hsla()));
-            composing = Some((at, line));
-        }
-
-        if let Some(mut geometry) = self.geometry.get() {
-            geometry.cursor = cursor_info.map(|(row, col, cells, ..)| cell_bounds(col, row, cells));
-            self.geometry.set(Some(geometry));
-        }
-
-        let now = Instant::now();
-        let mut motion = self.motion.get();
-        if cursor_info.is_none() {
-            motion.shown = false;
-        }
-        let cell_of_cursor = cursor_info.map(|(row, col, ..)| (col, row));
-        let mut glide = false;
-        let cursor = cursor_info.map(|(row, col, cells, shape, c, flags)| {
-            let fade = config.cursor.blink_fade as f32 / 1000.;
-            let since = if fade > 0. { now.duration_since(self.blink_at).as_secs_f32() / fade } else { 1. };
-            let dim = config.cursor.blink_dim;
-            let lit = if !self.focused {
-                1.
-            } else if self.cursor_on {
-                dim + (1. - dim) * since.min(1.)
-            } else {
-                1. - (1. - dim) * since.min(1.)
-            };
-            if self.focused && since < 1. {
-                window.request_animation_frame();
-            }
-            let color = cursor_color.opacity(lit);
-            let mut cursor_bounds = cell_bounds(col, row, cells);
-            cursor_bounds.origin.x += composed;
-            if config.cursor.smooth {
-                let target =
-                    (f32::from(cursor_bounds.origin.x - origin.x), f32::from(cursor_bounds.origin.y - origin.y));
-                let glide_time = Duration::from_millis(config.cursor.glide_time);
-                let ((x, y), moving) = motion.toward(target, now, glide_time);
-                cursor_bounds.origin = point(origin.x + px(x), origin.y + px(y));
-                glide = moving;
-                if moving {
-                    window.request_animation_frame();
-                }
-            }
-            let on_cursor = on_cursor.opacity(lit);
-            let block = blocks::shape(c)
-                .filter(|_| shape == CursorShape::Block && cells == 1 && !flags.contains(Flags::HIDDEN))
-                .map(|block| (block, on_cursor.opacity(block.cover)));
-            let shown = c != ' ' && c != '\0' && !flags.contains(Flags::HIDDEN);
-            let text = (shape == CursorShape::Block && shown && block.is_none()).then(|| {
-                let face_idx = face_index(flags.contains(Flags::BOLD), flags.contains(Flags::ITALIC));
-                if cells == 1
-                    && c.is_ascii()
-                    && (ASCII_FIRST..=0x7e).contains(&(c as u8))
-                    && let Some(font_cache) = cache.fonts.as_mut()
-                    && let AsciiSlot::Direct { font_id, glyph_id, x, y } =
-                        font_cache.ascii_glyph(face_idx, c as u8, window.text_system())
-                {
-                    return CursorGlyph::Direct { font_id, glyph_id, offset: point(x, y), color: on_cursor, font_size };
-                }
-                let face = cache
-                    .fonts
-                    .as_ref()
-                    .map(|f| f.faces[face_idx].clone())
-                    .unwrap_or_else(|| font(config.font.family.clone()));
-                let text = c.to_string();
-                let run = TextRun {
-                    len: text.len(),
-                    font: face,
-                    color: on_cursor,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                CursorGlyph::Shaped(Box::new(window.text_system().shape_line(
-                    text.into(),
-                    font_size,
-                    &[run],
-                    Some(cell_width * cells as f32),
-                )))
-            });
-            let glow = (config.cursor.glow
-                && config.cursor.glow_strength > 0.
-                && self.focused
-                && shape != CursorShape::HollowBlock)
-                .then_some((config.cursor.glow_strength, config.cursor.glow_size));
-            let stroke =
-                px(config.cursor.thickness.unwrap_or_else(|| (f32::from(cell_height) / 9.).round().max(1.)).round());
-            CursorLayout {
-                bounds: cursor_bounds,
-                shape,
-                color,
-                glow,
-                rounded: config.cursor.rounded,
-                stroke,
-                text,
-                block,
-            }
-        });
-        self.motion.set(motion);
-
-        if let Some(content) = content_hash {
-            crate::lag::paint(&crate::lag::Paint {
-                pane: self.terminal.entity_id().as_u64(),
-                start: started,
-                cursor: cell_of_cursor,
-                drawn: cursor.as_ref().map(|cursor| {
-                    let (x, y) = (cursor.bounds.origin.x - origin.x, cursor.bounds.origin.y - origin.y);
-                    (f32::from(x) / f32::from(cell_width).max(1.), f32::from(y) / f32::from(cell_height).max(1.))
-                }),
-                moving: glide,
-                content,
-            });
-        }
-
-        Layout { hitbox, cell, marks, composing, cursor, pointer }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        layout: &mut Layout,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        window.handle_input(&self.focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
-        window.set_cursor_style(layout.pointer, &layout.hitbox);
-
-        for &(rect, color) in &layout.marks {
-            window.paint_quad(fill(rect, color));
-        }
-        if let Some((origin, line)) = &layout.composing {
-            let _ = line.paint(*origin, layout.cell.height, TextAlign::Left, None, window, cx);
-        }
-        if let Some(cursor) = &layout.cursor {
-            let b = cursor.bounds;
-            let height = f32::from(layout.cell.height);
-            let stroke = cursor.stroke.min(b.size.width).min(b.size.height);
-            let round = |radius: f32| if cursor.rounded { radius } else { 0. };
-            let lit = match cursor.shape {
-                CursorShape::Beam => Bounds::new(b.origin, size(stroke, b.size.height)),
-                CursorShape::Underline => {
-                    Bounds::new(point(b.origin.x, b.origin.y + b.size.height - stroke), size(b.size.width, stroke))
-                },
-                _ => b,
-            };
-            if let Some((bright, far)) = cursor.glow {
-                let light = |strength: f32, reach: f32| BoxShadow {
-                    color: cursor.color.opacity((strength * bright).min(1.)),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(reach * far),
-                    spread_radius: px(0.),
-                    inset: false,
-                };
-                let lights = [light(0.5, height * 0.3), light(0.3, height * 1.2)];
-                window.paint_drop_shadows(lit, Corners::all(px(round(2.))), &lights);
-            }
-            let solid = |bounds: Bounds<Pixels>, radius: f32| {
-                quad(bounds, px(radius), cursor.color, px(0.), transparent_black(), BorderStyle::default())
-            };
-            match cursor.shape {
+            match shape {
                 CursorShape::Block => {
-                    window.paint_quad(solid(lit, round(2.)));
-                    if let Some(text) = &cursor.text {
-                        match text {
-                            CursorGlyph::Direct { font_id, glyph_id, offset, color, font_size } => {
-                                let _ = window.paint_glyph(b.origin + *offset, *font_id, *glyph_id, *font_size, *color);
-                            },
-                            CursorGlyph::Shaped(line) => {
-                                let _ = line.paint(b.origin, layout.cell.height, TextAlign::Left, None, window, cx);
-                            },
-                        }
-                    }
-                    if let Some((block, ink)) = cursor.block {
-                        for rect in block.rects(b, window.scale_factor()) {
-                            window.paint_quad(fill(rect, ink));
+                    quads.push(GpuQuad {
+                        rect: lit,
+                        clip: pane_clip,
+                        color: cur_color.pack_u32(),
+                        kind: quad_kind::RECT,
+                        flags: wflag,
+                        p0: round(2.0),
+                        ..GpuQuad::default()
+                    });
+                    // When resting near the target cell, redraw the underlying glyph in `on_cursor` contrast color.
+                    if !is_moving && alpha > 0.35 {
+                        let ink_c = cache.on_cursor.opacity(alpha).pack_u32();
+                        let cell_x0 = (origin_px[0] + ci.col as f32 * cell_px[0]).round();
+                        let cell_y0 = (origin_px[1] + ci.row as f32 * cell_px[1]).round();
+                        if let Some(g) = ci.glyph {
+                            push_atlas_quad(quads, cell_x0, cell_y0 + metrics.baseline_px, g, ink_c, pane_clip, wflag);
+                        } else if let Some(bshape) = ci.block {
+                            let rect_log = Bounds::new(
+                                point(px(cell_x0 / scale), px(cell_y0 / scale)),
+                                size(px(cw_px / scale), px(ch_px / scale)),
+                            );
+                            for part in bshape.rects(rect_log, scale) {
+                                let x0 = (part.left().0 * scale).round();
+                                let y0 = (part.top().0 * scale).round();
+                                let x1 = (part.right().0 * scale).round();
+                                let y1 = (part.bottom().0 * scale).round();
+                                quads.push(GpuQuad {
+                                    rect: [x0, y0, x1 - x0, y1 - y0],
+                                    clip: pane_clip,
+                                    color: ink_c,
+                                    kind: quad_kind::RECT,
+                                    flags: wflag,
+                                    ..GpuQuad::default()
+                                });
+                            }
+                        } else {
+                            let _ = (ci.ch, ci.face_slot);
                         }
                     }
                 },
-                CursorShape::Beam | CursorShape::Underline => window.paint_quad(solid(lit, round(1.))),
+                CursorShape::Beam | CursorShape::Underline => {
+                    quads.push(GpuQuad {
+                        rect: lit,
+                        clip: pane_clip,
+                        color: cur_color.pack_u32(),
+                        kind: quad_kind::RECT,
+                        flags: wflag,
+                        p0: round(1.0),
+                        ..GpuQuad::default()
+                    });
+                },
                 CursorShape::HollowBlock => {
-                    let line = px(1.);
-                    let (o, s) = (b.origin, b.size);
-                    for edge in [
-                        Bounds::new(o, size(s.width, line)),
-                        Bounds::new(point(o.x, o.y + s.height - line), size(s.width, line)),
-                        Bounds::new(o, size(line, s.height)),
-                        Bounds::new(point(o.x + s.width - line, o.y), size(line, s.height)),
-                    ] {
-                        window.paint_quad(fill(edge, cursor.color));
-                    }
+                    quads.push(GpuQuad {
+                        rect: lit,
+                        clip: pane_clip,
+                        color: cur_color.pack_u32(),
+                        kind: quad_kind::HOLLOW,
+                        flags: wflag,
+                        p0: round(2.0),
+                        p1: (1.0 * scale).round().max(1.0),
+                        ..GpuQuad::default()
+                    });
                 },
                 CursorShape::Hidden => {},
             }
         }
+    } else {
+        motion.reset();
+    }
 
-        let view = self.view.clone();
-        let hitbox = layout.hitbox.clone();
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                view.update(cx, |view, cx| view.mouse_down(event, window, cx));
-            }
-        });
-        let view = self.view.clone();
-        let hitbox = layout.hitbox.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble {
-                let hovered = hitbox.is_hovered(window);
-                view.update(cx, |view, cx| view.mouse_move(event, hovered, window, cx));
-            }
-        });
-        let view = self.view.clone();
-        let hitbox = layout.hitbox.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble {
-                let hovered = hitbox.is_hovered(window);
-                view.update(cx, |view, cx| view.mouse_up(event, hovered, window, cx));
-            }
-        });
-        let view = self.view.clone();
-        let hitbox = layout.hitbox.clone();
-        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                view.update(cx, |view, cx| view.scroll_wheel(event, window, cx));
-            }
+    // Inactive split pane dim overlay.
+    if params.inactive_dim > 0.0 {
+        let a = (params.inactive_dim.clamp(0.0, 1.0) * 255.0).round() as u8;
+        quads.push(GpuQuad {
+            rect: pane_px,
+            clip: pane_clip,
+            color: pack_rgba_u8(0, 0, 0, a),
+            kind: quad_kind::RECT,
+            flags: wflag,
+            ..GpuQuad::default()
         });
     }
+    let post_fg_quads = post_start..quads.len() as u32;
+
+    crate::lag::paint(&crate::lag::Paint {
+        pane: params.pane_id,
+        start: paint_start,
+        cursor: cursor_cell_coord,
+        drawn: drawn_cells,
+        moving,
+        content: cache.content_hash,
+    });
+
+    let geometry = Geometry {
+        bounds: params.bounds_logical,
+        origin: origin_log,
+        cell: size(px(metrics.cell_width), px(metrics.cell_height)),
+        cols,
+        rows,
+        cursor: cursor_bounds_log,
+    };
+
+    let draw = PaneDraw {
+        pane_id: params.pane_id,
+        origin_px,
+        cell_size_px: cell_px,
+        cols: cols as u32,
+        rows: rows as u32,
+        underline_y_px: metrics.underline_y_px,
+        strike_y_px: metrics.strike_y_px,
+        stroke_px: metrics.stroke_px,
+        scissor_px: [pane_px[0] as i32, pane_px[1] as i32, pane_px[2] as i32, pane_px[3] as i32],
+        ground_quads,
+        pre_fg_quads,
+        post_fg_quads,
+        images: cache.images.clone(),
+    };
+
+    Ok(PaneBuildOut { draw, geometry, animating })
 }
 
-/// Fast heuristic for whether a same-style ASCII run could form a programming font ligature
-/// (adjacent punctuation like `->`/`!=`/`::`, `www`, `0x`, or bracketed tags like `[ ]`/`[todo]`).
 #[inline]
-fn may_have_ligature(bytes: &[u8]) -> bool {
-    if bytes.len() < 2 {
-        return false;
+fn make_gpu_cell(fg: u32, bg: u32, ul: u32, mut flags: u32, glyph: AtlasGlyph, baseline_px: f32) -> GpuCell {
+    if glyph.uv[2] == 0 || glyph.uv[3] == 0 {
+        return GpuCell { fg, bg, ul, flags, ..GpuCell::default() };
     }
-    let mut prev = bytes[0];
-    if prev == b'[' {
-        return true;
+    flags |= 32; // has_glyph
+    if glyph.is_color {
+        flags |= 16; // is_color
     }
-    for &b in &bytes[1..] {
-        if b == b'['
-            || (prev.is_ascii_punctuation() && b.is_ascii_punctuation())
-            || (prev == b'0' && (b == b'x' || b == b'X'))
-            || (prev == b'w' && b == b'w')
-            || (prev == b'f' && (b == b'i' || b == b'l'))
-        {
-            return true;
-        }
-        prev = b;
-    }
-    false
+    let top_from_cell =
+        (baseline_px.round() as i32 - i32::from(glyph.top)).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let uv_xy = u32::from(glyph.uv[0]) | (u32::from(glyph.uv[1]) << 16);
+    let uv_wh = u32::from(glyph.uv[2]) | (u32::from(glyph.uv[3]) << 16);
+    let glyph_off = (glyph.left as u16 as u32) | ((top_from_cell as u16 as u32) << 16);
+    GpuCell { fg, bg, ul, flags, uv_xy, uv_wh, glyph_off, pad: 0 }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
-fn push_decorations(
-    font_cache: &FontCache,
-    underlines: &mut Vec<(Point<Pixels>, Pixels, UnderlineStyle)>,
-    strikes: &mut Vec<(Point<Pixels>, Pixels, StrikethroughStyle)>,
-    origin: Point<Pixels>,
-    cell_width: Pixels,
-    cell_height: Pixels,
-    row: usize,
-    col: usize,
-    cells: usize,
-    face_idx: usize,
-    style: &RunStyle,
-    thickness: Pixels,
+pub fn push_atlas_quad(
+    out: &mut Vec<GpuQuad>,
+    pen_x_px: f32,
+    baseline_y_px: f32,
+    glyph: AtlasGlyph,
+    color: u32,
+    clip: [f32; 4],
+    flags: u32,
 ) {
-    if style.underline != Line::None {
-        let color = Some(style.underline_color.unwrap_or(style.fg));
-        let ustyle = match style.underline {
-            Line::None => unreachable!(),
-            Line::Single => UnderlineStyle { thickness, color, wavy: false },
-            Line::Double => UnderlineStyle { thickness: thickness * 2., color, wavy: false },
-            Line::Curl => UnderlineStyle { thickness, color, wavy: true },
-        };
-        let pos = point(
-            origin.x + cell_width * col as f32,
-            origin.y + cell_height * row as f32 + font_cache.underline_y[face_idx],
-        );
-        let width = cell_width * cells as f32;
-        if let Some(last) = underlines.last_mut()
-            && last.0.y == pos.y
-            && (f32::from(last.0.x + last.1) - f32::from(pos.x)).abs() < 0.01
-            && last.2 == ustyle
-        {
-            last.1 += width;
-        } else {
-            underlines.push((pos, width, ustyle));
-        }
-    }
-    if style.strike {
-        let sstyle = StrikethroughStyle { thickness, color: Some(style.fg) };
-        let pos = point(
-            origin.x + cell_width * col as f32,
-            origin.y + cell_height * row as f32 + font_cache.strike_y[face_idx],
-        );
-        let width = cell_width * cells as f32;
-        if let Some(last) = strikes.last_mut()
-            && last.0.y == pos.y
-            && (f32::from(last.0.x + last.1) - f32::from(pos.x)).abs() < 0.01
-            && last.2 == sstyle
-        {
-            last.1 += width;
-        } else {
-            strikes.push((pos, width, sstyle));
-        }
-    }
-}
-
-/// Adds a cell's background, growing the rectangle before it when that one
-/// ends where this cell starts and has the same color.
-fn push_background(list: &mut Vec<(usize, usize, usize, Hsla)>, row: usize, col: usize, cells: usize, color: Hsla) {
-    if let Some(last) = list.last_mut()
-        && last.0 == row
-        && last.1 + last.2 == col
-        && last.3 == color
-    {
-        last.2 += cells;
+    if glyph.uv[2] == 0 || glyph.uv[3] == 0 {
         return;
     }
-    list.push((row, col, cells, color));
+    let gx = pen_x_px + f32::from(glyph.left);
+    let gy = baseline_y_px - f32::from(glyph.top);
+    out.push(GpuQuad {
+        rect: [gx, gy, f32::from(glyph.uv[2]), f32::from(glyph.uv[3])],
+        clip,
+        color,
+        color2: 0,
+        kind: if glyph.is_color { quad_kind::GLYPH_COLOR } else { quad_kind::GLYPH_MONO },
+        flags,
+        p0: f32::from(glyph.uv[0]),
+        p1: f32::from(glyph.uv[1]),
+        p2: f32::from(glyph.uv[2]),
+        p3: f32::from(glyph.uv[3]),
+    });
 }
 
-/// Adds a cell's block element. A row of cells with the same one in the same
-/// color is one entry, when the shape is the same across the cell's width.
-fn push_block(
-    list: &mut Vec<(usize, usize, usize, blocks::Shape, Hsla)>,
-    row: usize,
-    col: usize,
-    shape: blocks::Shape,
-    color: Hsla,
-) {
-    if let Some(last) = list.last_mut()
-        && last.0 == row
-        && last.1 + last.2 == col
-        && last.3 == shape
-        && last.4 == color
-        && shape.spans_width()
-    {
-        last.2 += 1;
-        return;
-    }
-    list.push((row, col, 1, shape, color));
+#[inline]
+fn brighten_packed(c: PackedColor) -> PackedColor {
+    if c.tag() != PackedColor::TAG_SPEC && c.index() < 8 { PackedColor::indexed(c.index() as u8 + 8) } else { c }
 }
 
-/// Ends a run: the blank cells at its end are not text.
-fn finish(runs: &mut Vec<Run>, run_text: &mut String, mut run: Run) {
-    let slice = &run_text[run.text_start..run.text_start + run.text_len];
-    let trimmed = slice.trim_end_matches(' ').len();
-    if trimmed == 0 && run.style.underline == Line::None && !run.style.strike {
-        run_text.truncate(run.text_start);
-        return;
+#[inline]
+fn underline_bits(flags: Flags) -> u32 {
+    if !flags.intersects(Flags::ALL_UNDERLINES) {
+        return 0;
     }
-    if run.style.underline == Line::None && !run.style.strike {
-        run.cells -= run.text_len - trimmed;
-        run.text_len = trimmed;
-        run_text.truncate(run.text_start + trimmed);
+    if flags.contains(Flags::UNDERCURL) {
+        3
+    } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+        2
+    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+        4
+    } else if flags.contains(Flags::DASHED_UNDERLINE) {
+        5
+    } else {
+        1
     }
-    runs.push(run);
 }

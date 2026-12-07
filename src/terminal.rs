@@ -1,52 +1,24 @@
-//! One running terminal: the program, its PTY, and the grid it draws on.
-//!
-//! alacritty_terminal does the terminal emulation. An I/O thread
-//! ([`crate::pty`]) reads the PTY and updates the grid behind a lock; what
-//! the window needs to know about (new output, a title, a clipboard
-//! request, the exit) comes over a channel into this entity.
+//! One running terminal: the program, its PTY, and the SIMD VT grid it writes to.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
-use alacritty_terminal::tty::{self, Options as PtyOptions, Shell};
-use alacritty_terminal::vte::ansi::{CursorShape as VteCursorShape, CursorStyle, Rgb as VteRgb};
-use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::{ClipboardItem, Context, EventEmitter, Task};
+use base64::Engine;
+use parking_lot::Mutex;
 
 use crate::commands;
 use crate::config::{Clipboard, Config, CursorShape};
 use crate::graphics;
 use crate::palette;
-use crate::pty::{IoLoop, Msg, PtyReplies, Sender, SharedState};
-
-#[derive(Clone)]
-pub struct Listener {
-    tx: UnboundedSender<TermEvent>,
-    replies: Arc<PtyReplies>,
-}
-
-impl EventListener for Listener {
-    fn send_event(&self, event: TermEvent) {
-        match event {
-            TermEvent::PtyWrite(text) => self.replies.push_pty_write(text),
-            TermEvent::ColorRequest(index, format) => self.replies.push_color(index, format),
-            TermEvent::TextAreaSizeRequest(format) => self.replies.push_text_area(format),
-            other => {
-                let _ = self.tx.unbounded_send(other);
-            },
-        }
-    }
-}
+use crate::pty::{PtyHandle, PtyWriter, SharedState, Shell, WakeSignal, spawn_io};
+use crate::vt::{
+    Column, CursorShape as VteCursorShape, CursorStyle, Line, Osc52, Point as GridPoint, Scroll, Selection,
+    SelectionType, Side, Term, TermConfig, TermEvent, TermMode, WindowSize,
+};
 
 /// The grid's size in cells, and a cell's size in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,7 +29,7 @@ pub struct TermSize {
     pub cell_height: f32,
 }
 
-impl Dimensions for TermSize {
+impl alacritty_terminal::grid::Dimensions for TermSize {
     fn total_lines(&self) -> usize {
         self.rows
     }
@@ -76,14 +48,17 @@ impl From<TermSize> for WindowSize {
         WindowSize {
             num_lines: s.rows as u16,
             num_cols: s.cols as u16,
-            // whole pixels are all a program can be told: the nearest ones
+            // Whole pixels are all a program can be told: the nearest ones.
             cell_width: s.cell_width.round() as u16,
             cell_height: s.cell_height.round() as u16,
         }
     }
 }
 
+#[derive(Clone, Debug)]
 pub enum TerminalEvent {
+    /// New visible output arrived.
+    Wakeup,
     /// The title or the working directory changed.
     Title,
     Bell,
@@ -91,6 +66,10 @@ pub enum TerminalEvent {
     Command(CommandEvent),
     /// A program has something to tell the user.
     Notify(commands::Note),
+    /// OSC 52 clipboard write request.
+    ClipboardStore(u8, String),
+    /// OSC 52 clipboard read request (caller replies with `reply_clipboard`).
+    ClipboardLoad(u8),
     /// The program ended.
     Exited,
 }
@@ -105,28 +84,32 @@ pub enum CommandEvent {
     },
 }
 
+/// How long a `/proc/<pid>/cwd` fallback lookup is cached for tab title display
+/// when the shell has emitted neither an OSC title nor OSC 7.
+const CWD_CACHE_TTL: Duration = Duration::from_secs(2);
+
 pub struct Terminal {
-    pub term: Arc<FairMutex<Term<Listener>>>,
+    pub term: Arc<Mutex<Term>>,
     /// The images the program has put on screen.
     pub images: graphics::Shared,
     /// The commands the shell has told of.
     pub commands: commands::Shared,
     shared: Arc<SharedState>,
-    /// The command that was running, and how many had ended and failed,
-    /// when that was last looked at.
     commands_seen: (Option<u32>, (u64, u64)),
-    io: Sender,
+    writer: Arc<PtyWriter>,
     pub size: TermSize,
     title: Option<String>,
+    /// Latest CWD announced via OSC 7 (zero `/proc` syscalls).
+    osc7_cwd: Option<PathBuf>,
+    /// Debounced `/proc/<pid>/cwd` cache for title display when no OSC title/OSC 7 is set.
+    cached_cwd: Option<(Instant, Option<PathBuf>)>,
     shell_pid: u32,
     proc_cwd: PathBuf,
     /// The environment of the launch it was started for, if not lumen's own.
+    #[allow(dead_code)]
     pub env: Option<Env>,
     pub exited: bool,
-    _events: Task<()>,
 }
-
-impl EventEmitter<TerminalEvent> for Terminal {}
 
 /// What a new terminal starts with.
 #[derive(Clone, Default)]
@@ -134,23 +117,17 @@ pub struct Spawn {
     pub cwd: Option<PathBuf>,
     /// A program and its arguments, instead of the shell.
     pub command: Option<Vec<String>>,
-    /// The environment of the launch it is for, in place of lumen's own: see
-    /// [`crate::instance`]. None for lumen's own environment.
+    /// The environment of the launch it is for, in place of lumen's own.
+    #[allow(dead_code)]
     pub env: Option<Env>,
 }
 
 /// An environment, sorted by name. Shared: every terminal of a window gets the same one.
-pub type Env = std::sync::Arc<Vec<(String, String)>>;
+pub type Env = Arc<Vec<(String, String)>>;
 
-/// What the PTY sets in a terminal's environment itself, whatever lumen's or the launch's
-/// has: lumen's own variables, and what alacritty_terminal adds.
 const SET_HERE: &[&str] =
     &["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "USER", "HOME", "WINDOWID", "ALACRITTY_WINDOW_ID"];
 
-/// The program a terminal runs. For a launch's terminal, its shell is the launch's
-/// `$SHELL`, not lumen's (a daemon has the one systemd gave it), and what lumen's own
-/// environment has that the launch's doesn't is taken out with `env -u`: the PTY can only
-/// add to the environment it inherits from lumen.
 fn program(spawn: &Spawn, config: &Config, ours: impl Iterator<Item = String>) -> std::io::Result<Option<Shell>> {
     let (program, args) = match &spawn.command {
         Some(argv) if !argv.is_empty() => (Some(argv[0].clone()), argv[1..].to_vec()),
@@ -159,7 +136,6 @@ fn program(spawn: &Spawn, config: &Config, ours: impl Iterator<Item = String>) -
     let Some(env) = &spawn.env else { return Ok(program.map(|program| Shell::new(program, args))) };
     let theirs = |name: &str| env.iter().find(|(key, _)| key == name).map(|(_, value)| value);
     let program = program.or_else(|| theirs("SHELL").filter(|shell| !shell.is_empty()).cloned());
-    // a launch without SHELL runs lumen's, and keeps it named; what the config sets stays set
     let unset: Vec<String> = ours
         .filter(|name| {
             theirs(name).is_none()
@@ -172,12 +148,9 @@ fn program(spawn: &Spawn, config: &Config, ours: impl Iterator<Item = String>) -
         return Ok(program.map(|program| Shell::new(program, args)));
     }
     let program = program.or_else(|| std::env::var("SHELL").ok()).unwrap_or_else(|| "/bin/sh".into());
-    // env takes NAME=VALUE for a variable, also after --: such a program starts without it
     if program.contains('=') {
         return Ok(Some(Shell::new(program, args)));
     }
-    // env would say in the tab that the program isn't there, and the tab would close at
-    // once: the launch is told instead, as for a terminal started without env
     if !runnable(&program, theirs("PATH").map(String::as_str), spawn.cwd.as_deref()) {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("there is no program {program}")));
     }
@@ -188,15 +161,11 @@ fn program(spawn: &Spawn, config: &Config, ours: impl Iterator<Item = String>) -
     Ok(Some(Shell::new("/usr/bin/env".into(), wrapped)))
 }
 
-/// Whether a program can be started, as `env` looks for it from the terminal's folder
-/// `cwd`: by its path where it has a slash, else in the folders of `path`, where a
-/// relative folder is one from `cwd` and an empty one is `cwd` itself.
 fn runnable(program: &str, path: Option<&str>, cwd: Option<&std::path::Path>) -> bool {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     let executable =
         |file: &Path| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
-    // from the terminal's folder, not lumen's
     let from_cwd = |file: &Path| match cwd {
         Some(cwd) if file.is_relative() => cwd.join(file),
         _ => file.to_path_buf(),
@@ -210,220 +179,190 @@ fn runnable(program: &str, path: Option<&str>, cwd: Option<&std::path::Path>) ->
         .any(|dir| executable(&from_cwd(&Path::new(dir).join(program))))
 }
 
-/// A terminal whose program is running, before it is an entity.
+/// A terminal whose program is running, ready to be wrapped into a pane (or kept as a prewarmed spare).
 pub struct Started {
-    term: Arc<FairMutex<Term<Listener>>>,
+    term: Arc<Mutex<Term>>,
     images: graphics::Shared,
     commands: commands::Shared,
     shared: Arc<SharedState>,
-    io: Sender,
+    writer: Arc<PtyWriter>,
     size: TermSize,
     shell_pid: u32,
+    initial_cwd: Option<PathBuf>,
     env: Option<Env>,
-    events: UnboundedReceiver<TermEvent>,
+}
+
+impl Started {
+    pub fn into_terminal(self) -> Terminal {
+        Terminal::from_started(self)
+    }
 }
 
 impl Terminal {
-    /// Starts the program on a new PTY. This is the step that can fail.
-    ///
-    /// `size` is the grid the pane is expected to have. It is corrected when
-    /// the pane is first drawn, but a program that prints before that has
-    /// its output laid out for this size.
-    pub fn start(spawn: Spawn, config: &Config, size: TermSize) -> std::io::Result<Started> {
+    /// Starts the program on a new PTY (safe to invoke from a background prewarm thread).
+    pub fn start(spawn: Spawn, config: &Config, size: TermSize, wake: WakeSignal) -> std::io::Result<Started> {
         let shell = program(&spawn, config, std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()))?;
         let launch_env = spawn.env.clone();
+        let initial_cwd = spawn.cwd.clone();
         let mut env: HashMap<String, String> = spawn.env.iter().flat_map(|env| env.iter().cloned()).collect();
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("TERM_PROGRAM".into(), "lumen".into());
         env.insert("TERM_PROGRAM_VERSION".into(), env!("CARGO_PKG_VERSION").into());
-        // the config's own variables, which may change lumen's (TERM, for a system without its terminfo)
         env.extend(config.env.iter().map(|(name, value)| (name.clone(), value.clone())));
-        let options = PtyOptions { shell, working_directory: spawn.cwd, drain_on_exit: true, env };
-        let pty = tty::new(&options, size.into(), 0)?;
-        let shell_pid = pty.child().id();
+        let pty = PtyHandle::spawn(shell, spawn.cwd.as_deref(), &env, size.into())?;
+        let shell_pid = pty.child_pid();
 
-        let (tx, rx) = unbounded();
-        let replies = Arc::new(PtyReplies::default());
-        let listener = Listener { tx, replies: replies.clone() };
-        let inner_term = Term::new(term_options(config), &size, listener.clone());
-        let shared = Arc::new(SharedState::new(inner_term.mode().bits()));
-        let term = Arc::new(FairMutex::new(inner_term));
+        let inner = Term::new(term_options(config), size.rows, size.cols);
+        let shared = Arc::new(SharedState::new(inner.mode().bits(), wake));
+        let term = Arc::new(Mutex::new(inner));
         let images = graphics::Shared::default();
         let commands = commands::Shared::new(commands::Log::new(shell_pid).into());
         let cell = (size.cell_width, size.cell_height);
-        let io_loop = IoLoop::new(
+        let writer = spawn_io(
             term.clone(),
-            listener,
-            replies,
             shared.clone(),
             palette::snapshot(&config.colors),
             size.into(),
+            cell,
             pty,
             images.clone(),
             commands.clone(),
-            cell,
         )?;
-        let io = io_loop.sender();
-        io_loop.spawn();
-        Ok(Started { term, images, commands, shared, io, size, shell_pid, env: launch_env, events: rx })
+        Ok(Started { term, images, commands, shared, writer, size, shell_pid, initial_cwd, env: launch_env })
     }
 
-    pub fn new(started: Started, cx: &mut Context<Self>) -> Self {
-        let Started { term, images, commands, shared, io, size, shell_pid, env, events: mut rx } = started;
-        let events = cx.spawn(async move |this, cx| {
-            while let Some(first) = rx.next().await {
-                // output arrives in bursts: take what is there, redraw once
-                let mut batch = vec![first];
-                while let Ok(event) = rx.try_recv() {
-                    batch.push(event);
-                }
-                let alive = this.update(cx, |this, cx| {
-                    let mut woke = false;
-                    let mut dirty = false;
-                    for event in batch {
-                        match event {
-                            TermEvent::Wakeup => woke = true,
-                            TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => dirty = true,
-                            other => this.handle(other, cx),
-                        }
-                    }
-                    if woke {
-                        crate::lag::woke();
-                        if this.shared.commands_dirty.swap(false, Ordering::AcqRel) {
-                            this.notice_commands(cx);
-                        }
-                        cx.notify();
-                    } else if dirty {
-                        this.bump_generation();
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
-
-        Terminal {
+    pub fn from_started(started: Started) -> Self {
+        let Started { term, images, commands, shared, writer, size, shell_pid, initial_cwd, env } = started;
+        let cached_cwd = initial_cwd.map(|dir| (Instant::now(), Some(dir)));
+        Self {
             term,
             images,
             commands,
             shared,
             commands_seen: (None, (0, 0)),
-            io,
+            writer,
             size,
             title: None,
+            osc7_cwd: None,
+            cached_cwd,
             shell_pid,
             proc_cwd: PathBuf::from(format!("/proc/{shell_pid}/cwd")),
             env,
             exited: false,
-            _events: events,
         }
     }
 
-    /// Tells of the commands that were sent off or ended since this last looked.
-    fn notice_commands(&mut self, cx: &mut Context<Self>) {
+    /// Drains all pending PTY events and command notifications into `out`.
+    pub fn drain_events(&mut self, out: &mut Vec<TerminalEvent>) {
+        let woke = self.shared.wakeup_pending.swap(false, Ordering::AcqRel);
+        let pending = {
+            let mut lock = self.shared.events.lock();
+            if lock.is_empty() { Vec::new() } else { std::mem::take(&mut *lock) }
+        };
+        let mut dirty_blink = false;
+        for ev in pending {
+            match ev {
+                TermEvent::Title(t) => {
+                    if self.title.as_deref() != Some(t.as_str()) {
+                        self.title = Some(t);
+                        out.push(TerminalEvent::Title);
+                    }
+                },
+                TermEvent::ResetTitle => {
+                    if self.title.take().is_some() {
+                        out.push(TerminalEvent::Title);
+                    }
+                },
+                TermEvent::Cwd(dir) => {
+                    self.osc7_cwd = Some(dir);
+                    if self.title.is_none() {
+                        out.push(TerminalEvent::Title);
+                    }
+                },
+                TermEvent::Bell => out.push(TerminalEvent::Bell),
+                TermEvent::ClipboardStore(target, text) => out.push(TerminalEvent::ClipboardStore(target, text)),
+                TermEvent::ClipboardLoad(target) => out.push(TerminalEvent::ClipboardLoad(target)),
+                TermEvent::CursorBlinkingChange => dirty_blink = true,
+                TermEvent::Exited => {
+                    if !self.exited {
+                        self.exited = true;
+                        out.push(TerminalEvent::Exited);
+                    }
+                },
+            }
+        }
+        if woke {
+            crate::lag::woke();
+            if self.shared.commands_dirty.swap(false, Ordering::AcqRel) {
+                self.notice_commands(out);
+            }
+            out.push(TerminalEvent::Wakeup);
+        } else if dirty_blink {
+            self.bump_generation();
+            out.push(TerminalEvent::Wakeup);
+        }
+    }
+
+    fn notice_commands(&mut self, out: &mut Vec<TerminalEvent>) {
         let (running, ended, notes) = {
             let mut log = self.commands.lock().unwrap();
             let notes = log.take_notes();
             (log.running().map(|(id, _)| id), log.ended(), notes)
         };
         for note in notes {
-            cx.emit(TerminalEvent::Notify(note));
+            out.push(TerminalEvent::Notify(note));
         }
         let (was_running, had_ended) = std::mem::replace(&mut self.commands_seen, (running, ended));
         if ended.0 != had_ended.0 {
-            // of several that ended since the last look, one that failed is the news
-            cx.emit(TerminalEvent::Command(CommandEvent::Ended { failed: ended.1 != had_ended.1 }));
+            // Invalidate fallback CWD cache when a command finishes.
+            self.cached_cwd = None;
+            out.push(TerminalEvent::Command(CommandEvent::Ended { failed: ended.1 != had_ended.1 }));
         }
         if running.is_some() && running != was_running {
-            cx.emit(TerminalEvent::Command(CommandEvent::Started));
+            self.cached_cwd = None;
+            out.push(TerminalEvent::Command(CommandEvent::Started));
         }
     }
 
-    fn handle(&mut self, event: TermEvent, cx: &mut Context<Self>) {
-        match event {
-            TermEvent::Wakeup => {
-                crate::lag::woke();
-                self.notice_commands(cx);
-                cx.notify();
-            },
-            TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => cx.notify(),
-            TermEvent::Title(title) => {
-                self.title = Some(title);
-                cx.emit(TerminalEvent::Title);
-            },
-            TermEvent::ResetTitle => {
-                self.title = None;
-                cx.emit(TerminalEvent::Title);
-            },
-            TermEvent::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            TermEvent::ClipboardLoad(_, format) => {
-                let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
-                self.write(format(&text).into_bytes());
-            },
-            TermEvent::ColorRequest(index, format) => {
-                let color = self.term.lock().colors()[index];
-                let color = color.unwrap_or_else(|| {
-                    let rgb = palette::indexed(index, &cx.global::<Config>().colors);
-                    VteRgb { r: rgb.0, g: rgb.1, b: rgb.2 }
-                });
-                self.write(format(color).into_bytes());
-            },
-            TermEvent::PtyWrite(text) => {
-                // Asked what it is, the engine answers as a VT102 ("?6c"). Programs that
-                // wait for that answer (kitty's icat does, to know its other questions
-                // are through) take only a longer one: a VT220 with color.
-                let text = if text == "\x1b[?6c" { "\x1b[?62;22c".to_string() } else { text };
-                self.write(text.into_bytes())
-            },
-            TermEvent::TextAreaSizeRequest(format) => self.write(format(self.size.into()).into_bytes()),
-            TermEvent::Bell => cx.emit(TerminalEvent::Bell),
-            TermEvent::Exit | TermEvent::ChildExit(_) => {
-                if !self.exited {
-                    self.exited = true;
-                    cx.emit(TerminalEvent::Exited);
-                }
-            },
-        }
-    }
-
-    /// Sends bytes to the program, as if typed.
+    /// Sends bytes to the program immediately via direct non-blocking `write()`.
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         if !bytes.is_empty() {
-            self.io.send(Msg::Input(bytes));
+            self.writer.write_now(&bytes);
         }
+    }
+
+    /// Answers an OSC 52 clipboard load request.
+    pub fn reply_clipboard(&self, target: u8, text: &str) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let reply = format!("\x1b]52;{};{}\x1b\\", target as char, encoded);
+        self.writer.write_reply(reply.as_bytes());
     }
 
     /// Takes on what a changed config says about the terminal itself.
     pub fn configure(&self, config: &Config) {
         self.term.lock().set_options(term_options(config));
-        self.io.send(Msg::Palette(palette::snapshot(&config.colors)));
+        self.writer.set_palette(palette::snapshot(&config.colors));
         self.bump_generation();
     }
 
-    /// Monotonic counter incremented whenever visible terminal state changes.
     #[inline]
     pub fn generation(&self) -> u64 {
         self.shared.generation.load(Ordering::Acquire)
     }
 
-    /// Marks the grid as changed after a UI-side mutation (scroll, selection, resize).
     #[inline]
     pub fn bump_generation(&self) {
         self.shared.generation.fetch_add(1, Ordering::Release);
     }
 
-    /// Whether the shell has emitted any OSC 133 command mark on this terminal.
     #[inline]
     pub fn has_commands(&self) -> bool {
         self.shared.has_commands.load(Ordering::Acquire)
     }
 
     /// Clears any active selection and snaps back to the bottom of scrollback under one lock.
-    /// Returns `true` only when the visible grid actually changed.
     pub fn prepare_input(&self) -> bool {
         let mut term = self.term.lock();
         let had_selection = term.selection.take().is_some();
@@ -444,7 +383,7 @@ impl Terminal {
             return;
         }
         self.size = size;
-        self.io.send(Msg::Resize(size.into(), (size.cell_width, size.cell_height)));
+        self.writer.resize(size.into(), (size.cell_width, size.cell_height));
         commands::resize(&self.commands, &mut self.term.lock(), size);
         self.bump_generation();
     }
@@ -459,41 +398,40 @@ impl Terminal {
         self.bump_generation();
     }
 
-    /// The title the program set, or the folder the shell is in.
-    pub fn title(&self) -> String {
+    /// The title the program set, or the folder the shell is in (using cached OSC 7 / TTL `/proc`).
+    pub fn title(&mut self) -> String {
         if let Some(title) = self.title.as_ref().filter(|t| !t.is_empty()) {
             return title.clone();
         }
-        match self.cwd() {
-            Some(dir) => {
-                let home = dirs::home_dir();
-                if home.as_deref() == Some(dir.as_path()) {
-                    "~".into()
-                } else {
-                    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
-                }
-            },
-            None => "lumen".into(),
-        }
+        let dir = if let Some(ref osc7) = self.osc7_cwd {
+            Some(osc7.clone())
+        } else {
+            let now = Instant::now();
+            match &self.cached_cwd {
+                Some((at, cached)) if now.duration_since(*at) < CWD_CACHE_TTL => cached.clone(),
+                _ => {
+                    let fresh = std::fs::read_link(&self.proc_cwd).ok();
+                    self.cached_cwd = Some((now, fresh.clone()));
+                    fresh
+                },
+            }
+        };
+        format_dir_title(dir.as_deref())
     }
 
-    /// The process the pane started: the shell, or the program run in its place.
     pub fn shell_pid(&self) -> u32 {
         self.shell_pid
     }
 
-    /// What is typed at the prompt that is open, up to the cursor: see
-    /// [`commands::typing`].
     pub fn typing(&self) -> Option<String> {
         let term = self.term.lock();
         let log = self.commands.lock().unwrap();
         commands::typing(&log, &term)
     }
 
-    /// The folder the shell is in: where a new tab or split next to this
-    /// one starts.
+    /// Current working directory of the shell (for opening a new tab/split beside this one).
     pub fn cwd(&self) -> Option<PathBuf> {
-        std::fs::read_link(&self.proc_cwd).ok()
+        self.osc7_cwd.clone().or_else(|| std::fs::read_link(&self.proc_cwd).ok())
     }
 
     pub fn start_selection(&self, ty: SelectionType, point: GridPoint, side: Side) {
@@ -510,6 +448,7 @@ impl Terminal {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_selection(&self) {
         if self.term.lock().selection.take().is_some() {
             self.bump_generation();
@@ -520,14 +459,27 @@ impl Terminal {
         self.term.lock().selection_to_string().filter(|s| !s.is_empty())
     }
 
-    /// The grid point under a position given in cells from the top left of
-    /// what is shown, which may be scrolled back.
     pub fn grid_point(&self, col: usize, row: usize) -> GridPoint {
         let term = self.term.lock();
         let offset = term.grid().display_offset() as i32;
         let col = col.min(self.size.cols.saturating_sub(1));
         let row = row.min(self.size.rows.saturating_sub(1));
         GridPoint::new(Line(row as i32 - offset), Column(col))
+    }
+}
+
+fn format_dir_title(dir: Option<&std::path::Path>) -> String {
+    match dir {
+        Some(dir) => {
+            static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+            let home = HOME.get_or_init(dirs::home_dir);
+            if home.as_deref() == Some(dir) {
+                "~".into()
+            } else {
+                dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+            }
+        },
+        None => "lumen".into(),
     }
 }
 
@@ -542,7 +494,6 @@ fn term_options(config: &Config) -> TermConfig {
             },
             blinking: config.cursor.blink,
         },
-        // programs may ask for keys in the kitty keyboard protocol
         kitty_keyboard: true,
         semantic_escape_chars: config.selection.word_separators.clone(),
         osc52: match config.clipboard {
@@ -551,13 +502,12 @@ fn term_options(config: &Config) -> TermConfig {
             Clipboard::Both => Osc52::CopyPaste,
             Clipboard::Off => Osc52::Disabled,
         },
-        ..TermConfig::default()
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        self.io.send(Msg::Shutdown);
+        self.writer.shutdown();
     }
 }
 
@@ -591,9 +541,7 @@ mod tests {
             args.extend(["--".to_string(), program.to_string()]);
             Some(Shell::new("/usr/bin/env".into(), args))
         };
-        // HOME and TERM are set by the PTY itself; the rest of lumen's own is taken out
         assert_eq!(program(&spawn, &config, ours()).unwrap(), unset(&["INVOCATION_ID", "VIRTUAL_ENV"], "/bin/sh"));
-        // nothing to take out: the launch's shell, as it is
         let only = ["PATH".to_string()].into_iter();
         assert_eq!(program(&spawn, &config, only).unwrap(), Some(Shell::new("/bin/sh".into(), Vec::new())));
     }
