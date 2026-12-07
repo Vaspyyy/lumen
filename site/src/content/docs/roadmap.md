@@ -49,9 +49,8 @@ Things other terminals have and lumen doesn't, in no order. None of them has a d
 
 - **Not in any distribution's repositories.** lumen has [packages of its own](/docs/install/), which a system's updates don't know about: a new version is installed by hand.
 - **Packages for one kind of machine.** They are built for `x86_64`. On ARM, lumen is built from source.
-- **Linux only**, and Android for the phone app. No iPhone.
+- **Linux (Wayland + Vulkan) only**, and Android for the phone app. No X11, macOS, Windows or iPhone.
 - **The phone app shows no pictures**, has no splits and no search, and doesn't take your font and colors from the PC.
-- **Dragging a file out of the window** works on Wayland, not on X11.
 - **Animated pictures** show their first frame.
 - **Sixel pictures** are not drawn.
 - **The bell** makes no sound. It puts a dot on a tab you are not looking at.

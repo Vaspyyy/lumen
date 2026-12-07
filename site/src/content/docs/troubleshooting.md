@@ -39,7 +39,7 @@ Move the mouse onto the name first. If it is **not underlined**, lumen doesn't k
 - A program that uses the mouse itself, such as a file manager or an editor, gets the click. Hold `Shift` and the mouse is lumen's.
 - A listing printed over SSH names files on the other machine. lumen doesn't copy those.
 
-If it **is underlined** and the click copies nothing, lumen says why at the bottom of the window. Usually the helper that holds the clipboard is missing: install `wl-clipboard` on Wayland, `xclip` on X11.
+If it **is underlined** and the click copies nothing, lumen says why at the bottom of the window. Usually the helper that holds the clipboard is missing: install `wl-clipboard`.
 
 ## Commands have no marks
 
@@ -63,12 +63,11 @@ If it opens in the wrong program, say which editor you want: [`[editor]`](/docs/
 
 ## There is no light in the title bar
 
-The light and the numbers on tabs come from [pulse](/docs/machine/), which has to be installed: `go install github.com/Vaspyyy/pulse@latest`. Where it is installed and nothing shows:
+The light and the numbers on tabs are read directly from `/proc` when a tab bar is shown or a command is running. If nothing shows:
 
-- lumen has to find it: on the `PATH` lumen was started with, or in `~/go/bin` or `~/.local/bin`.
 - `enabled` in the `[pulse]` table of the config must not be `false`.
-- lumen looks for pulse every half minute until it finds it. One that was installed just now shows within that time.
-- A pulse that is too old to know `pulse watch` is started and ends at once. lumen tries three times, 20 seconds apart, and then leaves it alone until lumen is started again or the `[pulse]` table changes.
+- The tab bar must be visible (see [`[tabs]`](/docs/configuration/#tabs)).
+- To open the full monitor when you click the light, install [pulse](/docs/machine/): `go install github.com/Vaspyyy/pulse@latest` (on `PATH`, or in `~/go/bin` or `~/.local/bin`).
 
 ## A pane has other colors than the theme
 
@@ -94,7 +93,7 @@ A new tab or pane has the theme's colors again in any case. See [Colors](/docs/c
 
 ## The window is not see-through
 
-`opacity` below 1 needs a desktop that mixes windows together, which Wayland desktops and most X11 ones do. Blur behind the window is up to the desktop: KDE Plasma does it, others may not, and lumen is then see-through without blur.
+`opacity` below 1 needs a Wayland compositor that blends translucent windows (most do). Blur behind the window is up to the desktop: KDE Plasma supports it, others may not, and lumen is then see-through without blur.
 
 ## A key doesn't reach my program
 
@@ -116,4 +115,4 @@ That is what it does while a lumen runs: a new tab in the window you used last, 
 
 ## Something else
 
-Look through the [open issues](https://github.com/Vaspyyy/lumen/issues), and open a new one if yours isn't there. Say which version you have (`lumen --version`), your desktop, and whether it is Wayland or X11.
+Look through the [open issues](https://github.com/Vaspyyy/lumen/issues), and open a new one if yours isn't there. Say which version you have (`lumen --version`), your Wayland compositor, and your Vulkan driver.

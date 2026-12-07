@@ -4,7 +4,7 @@ nav: Introduction
 description: A terminal for Linux that knows what your tools print, and lets you use it.
 ---
 
-lumen is a terminal emulator for Linux. It is drawn by the graphics card, has tabs and splits built in, and runs on Wayland and X11.
+lumen is a terminal emulator for Linux. It draws directly with Vulkan, has tabs and splits built in, and runs on Wayland.
 
 ![lumen with two tabs and three panes: a file listing, a git log, and the results of a format check and a code search](/shots/panes.png)
 

@@ -33,7 +33,7 @@ docker run --rm -v "$PWD:/lumen" -w /lumen -e CARGO_TARGET_DIR=/build ubuntu:22.
     apt-get update &&
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates curl build-essential pkg-config dpkg-dev rpm \
-        libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev &&
+        libxkbcommon-dev libwayland-dev libfontconfig-dev libvulkan-dev &&
     curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
     . "$HOME/.cargo/env" &&
     cargo build --release --locked &&
@@ -53,6 +53,6 @@ docker run --rm -v "$PWD:/lumen:ro" debian:12 sh /lumen/packaging/verify.sh deb
 
 ## What the packages depend on
 
-lumen is linked against xkbcommon, its X11 part, and XCB: the tools that build the packages find those themselves. Vulkan, EGL and the Wayland client library are loaded when lumen starts, so no tool sees them, and each package names them by hand. `fc-match`, from fontconfig, tells lumen which fonts the system has.
+lumen is linked against xkbcommon and the Wayland client library: the tools that build the packages find those themselves. The Vulkan loader (`libvulkan.so.1`) and Fontconfig (`libfontconfig.so.1`) are loaded via `dlopen` when lumen starts, so no tool sees them, and each package names them by hand.
 
 The Arch package is called `lumen-terminal` and conflicts with `lumen`, `lumen-bin` and `lumen-git` from the AUR: a different program, whose command has the same name.

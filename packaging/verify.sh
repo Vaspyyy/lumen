@@ -43,15 +43,14 @@ arrived() {
         [ -f "$file" ] || fail "$file is missing"
     done
     lumen --version || fail "lumen doesn't start: a library it is linked against is not among the package's dependencies"
-    # lumen loads these when it opens a window, so no tool finds them in the program
+    # lumen loads these via dlopen when it opens a window, so no tool finds them in the program
     libraries=$(ldconfig -p)
-    for library in libvulkan.so.1 libEGL.so.1 libwayland-client.so.0 libwayland-egl.so.1; do
+    for library in libvulkan.so.1 libfontconfig.so.1 libwayland-client.so.0; do
         case $libraries in
             *"$library"*) ;;
             *) fail "$library is not installed: the package doesn't depend on what holds it" ;;
         esac
     done
-    command -v fc-match >/dev/null || fail "fc-match is not installed: the package doesn't depend on fontconfig"
 }
 
 gone() {
@@ -60,21 +59,60 @@ gone() {
     done
 }
 
-# A window with a command in it, drawn by the processor on a display nobody
-# sees. The command waits, so that lumen has drawn its tabs and its text
-# before it ends with it. $1 is the program, $2 the user to run it as (root
-# if left out).
+# A window with a command in it, drawn by software Vulkan (lavapipe) on a
+# headless Wayland compositor nobody sees. The command waits so lumen has drawn
+# its tabs and its text before it ends with it. $1 is the program, $2 the user
+# to run it as (root if left out).
 window() {
     mark=/tmp/lumen-ran
-    rm -f "$mark"
-    run="timeout 120 xvfb-run -a $1 -e sh -c 'sleep 3; echo ran > $mark'"
+    rm -f "$mark" /tmp/weston.log /tmp/window.log
+    rt=$(mktemp -d /tmp/lumen-rt.XXXXXX)
+    if [ -n "${2:-}" ]; then
+        chown "$2:$2" "$rt"
+    fi
+    chmod 700 "$rt"
+    w_help=$(weston --help 2>&1 || true)
+    case $w_help in
+        *'--renderer'*) w_render='--renderer=pixman' ;;
+        *) w_render='--use-pixman' ;;
+    esac
+    case $w_help in
+        *headless-backend.so*) w_back='--backend=headless-backend.so' ;;
+        *) w_back='--backend=headless' ;;
+    esac
+    w_cmd="export XDG_RUNTIME_DIR='$rt'; exec weston $w_back $w_render --width=1280 --height=800 --socket=lumen-test --idle-time=0 --no-config"
+    if [ -n "${2:-}" ]; then
+        su "$2" -c "$w_cmd" >/tmp/weston.log 2>&1 &
+    else
+        sh -c "$w_cmd" >/tmp/weston.log 2>&1 &
+    fi
+    w_pid=$!
+    i=0
+    while [ "$i" -lt 100 ] && [ ! -S "$rt/lumen-test" ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ ! -S "$rt/lumen-test" ]; then
+        kill "$w_pid" 2>/dev/null || true
+        wait "$w_pid" 2>/dev/null || true
+        rm -rf "$rt"
+        cat /tmp/weston.log
+        fail "headless weston did not create its Wayland socket"
+    fi
+    run="timeout 120 env -u DISPLAY XDG_RUNTIME_DIR='$rt' WAYLAND_DISPLAY=lumen-test '$1' -e sh -c 'sleep 3; echo ran > $mark'"
     if [ -n "${2:-}" ]; then
         run="su $2 -c \"$run\""
     fi
-    # what lumen printed stays in /tmp/window.log
-    if ! sh -c "$run" >/tmp/window.log 2>&1; then
+    rc=0
+    sh -c "$run" >/tmp/window.log 2>&1 || rc=$?
+    kill "$w_pid" 2>/dev/null || true
+    wait "$w_pid" 2>/dev/null || true
+    rm -rf "$rt"
+    if [ "$rc" -ne 0 ]; then
         cat /tmp/window.log
-        fail "lumen did not open, or did not end"
+        echo "--- weston.log ---"
+        cat /tmp/weston.log
+        fail "lumen did not open, or did not end (exit $rc)"
     fi
     cat /tmp/window.log
     [ -f "$mark" ] || fail "lumen opened and ran nothing"
@@ -104,7 +142,7 @@ case $kind in
         apt-get install -y -q --no-install-recommends "$dist/lumen-terminal_amd64.deb"
         arrived
         step "a window"
-        apt-get install -y -q --no-install-recommends xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri libegl-mesa0 fonts-dejavu-core
+        apt-get install -y -q --no-install-recommends weston mesa-vulkan-drivers fonts-dejavu-core
         window lumen
         step "remove"
         apt-get remove -y -q lumen-terminal
@@ -116,7 +154,7 @@ case $kind in
         dnf install -y "$dist/lumen-terminal.x86_64.rpm"
         arrived
         step "a window"
-        dnf install -y xorg-x11-server-Xvfb mesa-vulkan-drivers mesa-dri-drivers dejavu-sans-mono-fonts
+        dnf install -y weston mesa-vulkan-drivers dejavu-sans-mono-fonts
         window lumen
         step "remove"
         dnf remove -y lumen-terminal
@@ -138,7 +176,7 @@ case $kind in
         pacman -U --noconfirm "$dist/lumen-terminal-x86_64.pkg.tar.zst"
         arrived
         step "a window"
-        pacman -S --noconfirm --needed xorg-server-xvfb mesa vulkan-swrast ttf-dejavu
+        pacman -S --noconfirm --needed weston vulkan-swrast ttf-dejavu
         window lumen
         step "remove"
         pacman -R --noconfirm lumen-terminal
@@ -164,7 +202,7 @@ case $kind in
         refused "su tester -c '$fetched sh $here/install.sh'" "libraries are missing"
         [ ! -e "$home/.local/bin/lumen" ] || fail "install.sh left a program behind that can't start"
 
-        apt-get install -y -q --no-install-recommends libxkbcommon-x11-0
+        apt-get install -y -q --no-install-recommends libxkbcommon0 libwayland-client0
 
         step "what is loaded later is missing: it installs, and says so"
         as_tester "$fetched" >/tmp/out 2>&1 || {
@@ -172,20 +210,15 @@ case $kind in
             fail "install.sh failed"
         }
         cat /tmp/out
-        grep -q "doesn't seem to have libvulkan.so.1 libEGL.so.1 libwayland-client.so.0" /tmp/out || fail "install.sh did not name what is loaded later"
+        grep -q "doesn't seem to have libvulkan.so.1 libfontconfig.so.1" /tmp/out || fail "install.sh did not name what is loaded later"
         # no systemd runs for the user here: there is no service to turn on, and none is written
         grep -q "gets no service" /tmp/out || fail "install.sh did not say that there is no service"
         [ ! -e "$home/.config/systemd/user/lumen.service" ] && [ ! -e "$home/.config/systemd/user/lumen-update.timer" ] || fail "install.sh wrote a service that nothing can turn on"
         as_tester "" --uninstall
 
-        # The fonts first, and only ones that GPUI doesn't know by name: it ends
-        # the program when it finds none of a handful of common families, and
-        # lumen has to start all the same.
+        # Install only Liberation fonts plus runtime Vulkan, Fontconfig, and headless Weston.
         apt-get install -y -q --no-install-recommends fonts-liberation
-        apt-get install -y -q --no-install-recommends libvulkan1 libegl1 libwayland-client0 libwayland-egl1 \
-            xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri libegl-mesa0 fontconfig
-        known=$(fc-list : family | tr ',' '\n' | grep -x -E 'Lilex|IBM Plex Sans|Helvetica|Segoe UI|Ubuntu|Adwaita Sans|Cantarell|Noto Sans|DejaVu Sans|Arial' | sort -u | tr '\n' ' ') || true
-        [ -z "$known" ] || fail "this system has $known: the start without a font GPUI knows by name can't be tried here"
+        apt-get install -y -q --no-install-recommends libvulkan1 libfontconfig1 weston mesa-vulkan-drivers
 
         # From here on a stand-in says that systemd runs for the user, so that the
         # service is written as on a desktop.
@@ -211,14 +244,8 @@ case $kind in
         [ "$(ls -A "$home/.local/bin")" = lumen ] || fail "something is left next to the program: $(ls -A "$home/.local/bin")"
         [ ! -e "$home/.local/share/icons/hicolor/icon-theme.cache" ] || fail "install.sh made a list of the icons"
 
-        step "a window, with fonts that GPUI doesn't know by name"
+        step "a window, on headless Wayland with Liberation fonts"
         window "$home/.local/bin/lumen" tester
-
-        step "the same without fc-match to ask about the fonts"
-        mv /usr/bin/fc-match /usr/bin/fc-match.away
-        window "$home/.local/bin/lumen" tester
-        mv /usr/bin/fc-match.away /usr/bin/fc-match
-        grep -q "can't be found, using" /tmp/window.log || fail "lumen did not say which font it took instead"
 
         step "a second time, over the first"
         as_tester "$fetched" >/tmp/out 2>&1

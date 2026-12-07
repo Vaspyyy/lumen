@@ -3,11 +3,11 @@ title: Install
 description: Packages for Debian, Ubuntu, Fedora, openSUSE and Arch, one command for every other distribution, the app for Android, or build it yourself.
 ---
 
-lumen runs on Linux, on Wayland and X11. Every release comes as a package for the big distributions and as one command for the others. They are built for 64-bit Intel and AMD machines (`x86_64`); on any other machine, [build lumen from source](#build-it-from-source).
+lumen runs on Linux on Wayland with Vulkan. Every release comes as a package for the big distributions and as one command for the others. They are built for 64-bit Intel and AMD machines (`x86_64`); on any other machine, [build lumen from source](#build-it-from-source).
 
 Each way installs the program, the launcher entry and the icons, so lumen shows up in your desktop's application menu, a systemd service that keeps lumen waiting from login on, so that its first window opens at once, and a timer that [updates](#updates) lumen and its tools once a day. The install scripts turn both on where systemd runs for your user, the packages leave them off.
 
-lumen is drawn by the graphics card, so it needs a working graphics driver, with Vulkan or OpenGL. Any Mesa driver of the last few years will do.
+lumen draws directly with Vulkan 1.2, so it needs a working Vulkan driver (NVIDIA, AMD, Intel, or Mesa `lavapipe`). Any Mesa driver of the last few years will do.
 
 ## Debian and Ubuntu
 
@@ -59,8 +59,8 @@ This needs no root. The script fetches the newest release, checks that it arrive
 
 lumen needs a few libraries that a desktop has anyway:
 
-- xkbcommon with its X11 part, and XCB. lumen can't start without them. When one is missing, the script names it and installs nothing.
-- The Vulkan loader or EGL, and on Wayland the Wayland client library. lumen loads them when it opens its window. When one is missing, the script installs lumen and tells you.
+- `libxkbcommon` and `libwayland-client`. lumen is linked directly against them and can't start without them. When one is missing, the script names it and installs nothing.
+- The Vulkan loader (`libvulkan.so.1`) and Fontconfig (`libfontconfig.so.1`). lumen loads them via `dlopen` when it opens its window. When one is missing, the script installs lumen and tells you.
 
 Older systems, and the ones with another C library than glibc, such as Alpine, can't run the prebuilt program. The script says so and installs nothing. There, [build lumen from source](#build-it-from-source).
 
@@ -174,7 +174,7 @@ gh attestation verify lumen-terminal_amd64.deb --repo Vaspyyy/lumen
 
 Two small programs make lumen more useful, and both are optional:
 
-- **`wl-copy`** (package `wl-clipboard`) on Wayland, or **`xclip`** on X11. lumen uses it to put a file on the clipboard when you [click a file name](/docs/files-and-links/).
+- **`wl-copy`** (package `wl-clipboard`). lumen uses it to put a file on the clipboard when you [click a file name](/docs/files-and-links/).
 - **[glint](https://github.com/Vaspyyy/glint)**, version 0.11.1 or newer. It prints the listings whose names are files (since 0.11.0) and the thumbnails (since 0.11.1).
 
 ## Build it from source
@@ -184,16 +184,15 @@ On a machine the packages are not built for, or to work on lumen itself. It need
 ### What you need
 
 - **A recent Rust toolchain.** [rustup](https://rustup.rs) installs one.
-- **The development files of a few libraries** that the window toolkit links against.
+- **The development files of four libraries** that lumen links or loads.
 
 On Debian and Ubuntu, the libraries are:
 
 ```sh
-sudo apt install libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
-    libfontconfig-dev libvulkan-dev libasound2-dev
+sudo apt install libxkbcommon-dev libwayland-dev libfontconfig-dev libvulkan-dev
 ```
 
-That list is the one lumen's own tests are built with. Other distributions have the same libraries under their own names: xkbcommon (with its X11 part), Wayland, XCB, Fontconfig, the Vulkan loader and ALSA.
+That list is the one lumen's own checks are built with. Other distributions have the same libraries under their own names: xkbcommon, Wayland, Fontconfig and the Vulkan loader.
 
 ### Build and install
 

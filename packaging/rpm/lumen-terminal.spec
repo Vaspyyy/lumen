@@ -15,17 +15,14 @@ Summary:        A terminal emulator that understands what your tools print
 License:        GPL-3.0-or-later
 URL:            https://vaspyyy.github.io/lumen/
 
-# lumen loads these when it starts, so RPM doesn't find them in the program
+# lumen loads Vulkan and Fontconfig via dlopen when it starts, so RPM doesn't find them
 Requires:       libvulkan.so.1()(64bit)
-Requires:       libEGL.so.1()(64bit)
+Requires:       libfontconfig.so.1()(64bit)
 Requires:       libwayland-client.so.0()(64bit)
-Requires:       libwayland-egl.so.1()(64bit)
-# fc-match tells lumen which fonts the system has
-Requires:       fontconfig
-Recommends:     (wl-clipboard or xclip)
+Recommends:     wl-clipboard
 
 %description
-lumen is a GPU-rendered terminal for Linux, on Wayland and X11, with tabs
+lumen is a Vulkan-rendered terminal for Linux on Wayland, with tabs
 and splits built in. A file name in a listing is the file: a click copies
 it, Ctrl+Click opens it. Pictures a program sends are drawn in place.
 

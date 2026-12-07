@@ -22,10 +22,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: The system libraries GPUI links against
+      - name: The system libraries lumen links against
         run: |
           sudo sh packaging/apt-lists.sh
-          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libfontconfig-dev libvulkan-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # the lag recorder is only built when asked for: this keeps it building

@@ -27,7 +27,7 @@ jobs:
     # An old system on purpose: what is built here runs on every newer one.
     container: ubuntu:22.04
     steps:
-      - name: Tools, and the libraries GPUI links against
+      - name: Tools, and the libraries lumen links against
         run: |
           # apt-lists.sh does this for the jobs below, but this one has no git
           # yet to fetch the repository with: a source that doesn't answer for
@@ -43,7 +43,7 @@ jobs:
           fi
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config dpkg-dev rpm \
-            libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev
+            libxkbcommon-dev libwayland-dev libfontconfig-dev libvulkan-dev
       - uses: actions/checkout@v7
       - name: Rust
         run: |

@@ -11,7 +11,7 @@ The most useful thing is a good bug report. [Open an issue](https://github.com/V
 
 - what you did, what you expected, and what happened instead
 - the version (`lumen --version`)
-- your desktop, and whether it is Wayland or X11
+- your Wayland compositor and Vulkan driver
 
 If a program draws wrongly in lumen, say which program, and how to get it into that state.
 
@@ -70,7 +70,7 @@ LUMEN_LAG=~/lag.jsonl target/release/lumen
 scripts/lag.py ~/lag.jsonl
 ```
 
-Type as you normally do, then close the window. The record keeps which keys were pressed (any key that types text is just `char`, so what you typed isn't in it), how many bytes went to the program and came back, where the cursor was in each frame, and GPUI's own journal of input, draws and presents. With `LUMEN_LAG_DRIVE=1` the window types the scripted scenario instead, and quits after it.
+Type as you normally do, then close the window. The record keeps which keys were pressed (any key that types text is just `char`, so what you typed isn't in it), how many bytes went to the program and came back, where the cursor was in each frame, and timings of input, draws, frame callbacks and main-thread pauses. With `LUMEN_LAG_DRIVE=1` the window types the scripted scenario instead, and quits after it.
 
 To compare two builds, record each one and give both records to the report: `scripts/lag.py before.jsonl after.jsonl`.
 
@@ -83,7 +83,7 @@ The report has three parts:
 Before you trust a number:
 
 - Measure on an idle machine. `pulse load` says whether it is, and `scripts/lag.sh` won't measure on a busy one.
-- GPUI holds frames back: to 30 a second for a window without the focus, to 60 when the computer runs hot. The report says when frames came slower than the display's rate.
+- Animations pace on `wl_surface.frame`; if the compositor throttles frame callbacks (for example for an unfocused or hidden window), the report notes frames slower than the display's rate.
 - gamescope is not your desktop's compositor, and the scripted keys don't go through it. Use the hidden run to compare builds, and confirm a fix in a real window.
 
 ## This site

@@ -240,9 +240,12 @@ impl VkShared {
         // SAFETY: Loads system `libvulkan.so.1` via `dlopen`.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("can't load Vulkan loader: {e}"))?;
 
+        let major: u32 = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap_or(0);
+        let minor: u32 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap_or(0);
+        let patch: u32 = env!("CARGO_PKG_VERSION_PATCH").parse().unwrap_or(0);
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"lumen")
-            .application_version(vk::make_api_version(0, 0, 8, 0))
+            .application_version(vk::make_api_version(0, major, minor, patch))
             .engine_name(c"lumen-vk")
             .api_version(vk::API_VERSION_1_2);
 

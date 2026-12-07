@@ -29,7 +29,7 @@ background_image_fit = "cover"   # cover, contain, fill
 
 The picture lies over the background's own color, and the text over it. With `background_image_opacity` low, it is a hint behind the text; at 1 it is all there is. `cover` fills the window and cuts off what sticks out, `contain` shows all of the picture with room beside it, `fill` stretches it to the window's shape.
 
-PNG, JPEG, WebP, SVG and the other usual kinds work, and a GIF that moves keeps moving (lumen then draws all the time, which costs a little power). `~` is your home folder, and a path that doesn't start at `/` or `~` starts in the folder `lumen.toml` is in: `background_image = "wall.png"` is a picture beside it. In the [settings menu](/docs/configuration/#the-settings-menu), a picture is typed in from `/` or `~/`, and lumen checks that it is there and is a picture.
+PNG, JPEG, WebP, GIF and BMP work (animated GIFs show their first frame). `~` is your home folder, and a path that doesn't start at `/` or `~` starts in the folder `lumen.toml` is in: `background_image = "wall.png"` is a picture beside it. In the [settings menu](/docs/configuration/#the-settings-menu), a picture is typed in from `/` or `~/`, and lumen checks that it is there and is a picture.
 
 The picture is part of the background, so on a see-through window (`opacity` below 1) it is see-through too: the picture and the background's color together let through as much of the desktop as `opacity` says, and `background_image_opacity` is how much of that is the picture. With `contain`, the room beside the picture is the background alone, and the picture itself covers a little more.
 

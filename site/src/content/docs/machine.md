@@ -1,21 +1,21 @@
 ---
 title: The machine
-description: What the machine is busy with, and what each tab costs it. Shown where pulse is installed.
+description: What the machine is busy with, and what each tab costs it, read directly from /proc.
 ---
 
-A build is slow, the fans are loud, a game stutters: something is using the machine, and the terminal you are looking at usually knows nothing about it. lumen does, where [pulse](/docs/tools/#pulse) is installed. pulse is the tool of the family that says what the machine is busy with, and lumen shows what it says where you work.
+A build is slow, the fans are loud, a game stutters: something is using the machine, and the terminal you are looking at usually knows nothing about it. lumen reads CPU and memory usage directly from `/proc` — no background daemon or extra package required. If [pulse](/docs/tools/#pulse) is installed, clicking the light opens its full terminal monitor.
 
 ![lumen with three tabs. The first reads "cargo build" and shows 5.6 and 4.1G beside its name, the second shows 0.4 and 1.4G. A light at the right of the title bar is lit, and a note under it reads "busy: cpu at 13.2 of 16 cores, most from cargo build (5.6 cores)"](/shots/machine.png)
 
-pulse is [on GitHub](https://github.com/Vaspyyy/pulse), and `go install github.com/Vaspyyy/pulse@latest` installs it. Without it, nothing on this page is shown, and nothing else in lumen is missing.
+To open the full interactive monitor from the title bar, install [pulse](https://github.com/Vaspyyy/pulse) (`go install github.com/Vaspyyy/pulse@latest`). Without it, the light and tab meters still work in process.
 
 ## The light in the title bar
 
-At the right of the title bar, next to the window's buttons, is a small light. It is **lit when pulse calls the machine busy**: the CPU or the graphics card is under load, a game runs, or memory is short. Otherwise it is faint.
+At the right of the title bar, next to the window's buttons, is a small light. It is **lit when the machine is busy**: the CPU is under load or memory is short. Otherwise it is faint.
 
-Rest the mouse on it and it says why, in pulse's words, and how much of the CPU and the memory is in use.
+Rest the mouse on it and it says why, and how much of the CPU and the memory is in use.
 
-**A click on it opens pulse** in a new tab: the full monitor, with every process.
+**A click on it opens `pulse`** in a new tab when installed: the full monitor, with every process.
 
 ## What a tab costs
 
@@ -41,12 +41,9 @@ pulse looks every three seconds, so "up to" is the most that was seen: a short p
 
 ## What it takes
 
-- pulse on your `PATH`, or in `~/go/bin` or `~/.local/bin`, where lumen looks too.
-- Nothing else. lumen starts one pulse for all its windows, tells it which shells to look at, and stops it when lumen ends.
+lumen samples `/proc/stat`, `/proc/meminfo`, and each shell's child subtree (`/proc/<pid>/task/*/children`) only when a tab bar is visible or a command is running. When nothing needs a reading, it does not wake up.
 
-lumen looks for pulse when it starts, and every half minute from then on until it finds it. Install pulse later, and it shows within about half a minute, in the lumen that is open.
-
-If pulse ends by itself, or says nothing for longer than three of its looks and five seconds, what it last said is taken off the screen. lumen starts it again after 20 seconds. After three starts in a row that led to no reading, it leaves pulse alone.
+Optional: `pulse` on your `PATH`, or in `~/go/bin` or `~/.local/bin`, for clicking the title-bar light to launch `pulse tui`.
 
 ## Settings
 
@@ -54,7 +51,7 @@ In the [config](/docs/configuration/#pulse):
 
 ```toml
 [pulse]
-enabled = true     # false: lumen does not start pulse
+enabled = true     # false: lumen does not sample /proc
 every = 3          # seconds between two looks, from 1 to 60
 ```
 

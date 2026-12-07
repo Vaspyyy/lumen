@@ -1,77 +1,85 @@
 ---
 title: How it works
-description: What lumen is built from, and the two ideas in it that are its own.
+description: What lumen is built from, and the ideas in it that are its own.
 ---
 
-lumen is written in Rust, and stands on two parts that have proven themselves in other programs.
+lumen is written in Rust with no UI toolkit or external terminal engine in the desktop app.
 
-- **The terminal itself** is [alacritty_terminal](https://crates.io/crates/alacritty_terminal), the engine of the Alacritty terminal: it understands escape sequences, and keeps the grid of cells and the scrollback.
-- **The window and everything drawn in it** is [GPUI](https://github.com/longbridge/gpui-fast), the UI framework of the Zed editor. It draws with the graphics card, on Wayland and on X11.
+- **The terminal engine (`src/vt/`)** is a single-pass SIMD VT parser (AVX2 and SSE2 ASCII scanning, bulk UTF-8 validation and table-free character width) over a 16-byte cell grid with branchless ring-buffer scrollback. `OSC 133` command marks live inline on each cell and row summary, and sparse per-row side tables hold hyperlinks, pictures, combining marks and underline colors.
+- **The window and input (`src/platform.rs`)** speak Wayland directly through `wayland-client` (`xdg-shell`, decorations, fractional scale, viewporter, clipboard, primary selection, file drops, `xdg-activation`, KDE blur and `text-input-v3` IME) with `xkbcommon` for keymaps, compose and repeat.
+- **Fonts and shaping (`src/fonts.rs`)** load `libfontconfig.so.1` via `dlopen` (only the configured faces on startup, with lazy per-codepoint fallback), rasterize with `swash` into shelf-packed `R8Unorm` and lazy `RGBA8` emoji atlases, and call `rustybuzz` only on runs that need ligatures or complex shaping.
+- **The renderer (`src/render/`)** draws directly with Vulkan 1.2 (`ash`) using six precompiled SPIR-V shaders, a persistent `VkPipelineCache`, and persistently mapped per-pane `GpuCell` storage buffers.
 
-What lumen adds is everything between the two: tabs and splits, the keyboard and the mouse, links, pictures, search, the config file.
+## A grid that only uploads what changed
 
-## A screen that is drawn every frame
+Each pane holds a persistently mapped `GpuCell` buffer on the GPU. When text arrives, only dirty rows are rewritten. On cursor blink or glide frames, zero grid bytes are touched.
 
-GPUI redraws the window whenever something changes. lumen lays out the cells of each visible pane: backgrounds and the marks of a search first, then pictures, then text, then the line under a link, and last the cursor and its light.
+The grid renders in two passes — backgrounds and search highlights first, then inline Kitty pictures, then text, underlines and combining marks — so wide CJK glyphs and italic overhangs never clip against neighboring cell backgrounds. Window frames, rounded corners, cutout drop shadows, icons and the cursor's glow are analytical signed-distance-field quads drawn in one shader.
 
-The cursor's glow and glide are done there. The cursor is not a cell that is filled in: it is a shape with a position of its own, which moves towards the cell it belongs in.
+The cursor is not a filled cell: it is a shape with a position of its own that glides smoothly toward the cell it belongs in.
 
 ## The thread that listens
 
-A program in a terminal writes to a *PTY*, a pipe that behaves like a terminal. One thread per pane reads from it and hands what it reads to the engine, which updates the grid. The window is told that there is something new and draws the grid when it gets to it. A program that prints faster than the screen can show loses no time over that.
+A program in a terminal writes to a *PTY*, a pipe that behaves like a terminal. One thread per pane reads from it in level-triggered mode and parses bytes in a single pass. Terminal queries (`CPR`, `DA`, `XTVERSION`, `CSI 14/16/18 t`, `DECRQM`) answer straight back to the PTY without waiting for the UI thread. Keystrokes write non-blockingly straight to the master PTY on the main thread, falling back to `POLLOUT` only if the pipe is full.
 
-That thread is lumen's own, for one reason: pictures.
+When a program ends a Kitty graphics transfer (`ESC _ G`), the parser yields right after the closing sequence so PNG and zlib decoding runs outside the terminal lock, then applies the placement at that exact cursor cell before resuming the rest of the buffer.
 
 ## Pictures as cells
 
-Pictures arrive in escape sequences of a kind the engine drops. So lumen looks at what a program prints before the engine does, takes the picture commands out, and passes the rest on untouched.
+A picture occupies cells, as text does. Each placed cell records its placement ID and tile coordinates inside the row's sparse `RowExtra::images` side table, so the grid scrolls, reflows, erases and overwrites pictures alongside text without allocating strings or cloning links. Adjacent tiles are coalesced horizontally and vertically into a single textured draw call per image slice.
 
-The harder question is what a picture *is* on a grid of characters. It has to scroll with the text, disappear when the screen is cleared, and be covered when something is printed over it. Teaching the engine all of that would mean rewriting it.
-
-lumen does something simpler. A picture occupies cells, as text does. lumen marks each of those cells with a link of its own kind that names the picture and the part of it that belongs in that cell. The engine knows links: it scrolls them, erases them and overwrites them along with the cells they are on. It moves pictures around without knowing what one is.
-
-When a pane is drawn, the cells with such a mark are not drawn as text. The drawing code looks the picture up by the mark and draws that part of it.
-
-When no cell names a picture any more, because it has scrolled out of the scrollback or was cleared, lumen frees it the next time it tidies up. A picture a program gave a number to is kept for a while longer, so that the program can show it again.
+When no cell references a picture any more, because it scrolled past scrollback or was cleared, lumen frees it and evicts its GPU texture.
 
 ## Names as files
 
-File names work the other way around. Here the program that prints a listing does the marking: it puts an ordinary link around each name. lumen reads the link under the mouse, sees that it leads to a file on this machine, and treats the cells it covers as that file.
+File names work the other way around. The program that prints a listing wraps each name in an ordinary `OSC 8` link. lumen interns each link once per grid, checks the link under the pointer, sees that it leads to a local file, and treats the covered cells as that file.
 
 Nothing is guessed from the text. A path that merely looks like a file name is text, and a name is a file only because the program said so.
 
 ## A shell that waits
 
-With [`prewarm`](/docs/instant-tabs/) on, a window keeps one terminal that is not shown: a shell that has already started. A new tab takes it and shows it, and the next one is started behind the scenes.
+On cold start, the first shell is spawned concurrently with background Vulkan initialization so it is already running by the time the first frame appears. With [`prewarm`](/docs/instant-tabs/) on, each window also keeps one spare shell ready for the next tab or split.
+
+## Built-in machine telemetry
+
+`src/pulse.rs` reads `/proc/stat`, `/proc/meminfo`, and each tracked shell's subtree via `/proc/<pid>/task/*/children` (falling back to a full `/proc` scan only when a kernel hides `children`), only when a tab bar is visible or a command is running. No helper daemon is spawned.
 
 ## One lumen for every window
 
-Usually a user has one lumen at a time. The first one listens on a socket, `lumen.sock` in `$XDG_RUNTIME_DIR/lumen`, that only the same user may connect to. A `lumen` started while it runs connects before it does anything else, before the GPU, the fonts or the config: it sends the folder, the program, its environment, its display and the launcher's focus token, and the running lumen opens the tab or the window. The launch ends a few milliseconds after it started, or, with `-e`, when the tab's program ends. If nothing answers, or the answer is no (another version, another display), it starts as a lumen of its own.
+Usually a user has one lumen at a time. The first one listens on `lumen.sock` in `$XDG_RUNTIME_DIR/lumen`, checked with `SO_PEERCRED` so only the same user may connect. A `lumen` started while it runs connects before loading Vulkan, fonts or config: it hands over the folder, program, environment, display and activation token, and the running lumen opens the tab or window in a few milliseconds.
 
-`lumen --daemon` is such a lumen without a window, started at login. It has no display until a launch names one, and when its last window closes it lets go of the display again and starts a GPU device for the next window. See [Opening lumen again](/docs/launching/).
+`lumen --daemon` waits without a window from login on. It holds no display until a launch names one, and when its last window closes it drops the display and prewarms a Vulkan device for the next one. See [Opening lumen again](/docs/launching/).
 
 ## Where things are
 
-```
+```text
 src/
-  main.rs       command line, window
-  instance.rs   one lumen for all windows: launches and the daemon
-  update.rs     lumen update: lumen, its tools and their skills at their newest releases
-  config.rs     the config file
+  main.rs       command line, single-threaded polling event loop
+  platform.rs   native Wayland client, clipboard, DnD, IME, xkbcommon
+  render/       native ash Vulkan 1.2 renderer + 6 GLSL/SPIR-V shaders
+  vt/           pure-Rust SIMD VT parser, 16-byte cell grid, reflow, selection
+  fonts.rs      dlopen libfontconfig, swash rasterizer, rustybuzz shaping, atlases
+  ui_types.rs   lightweight geometry, color and keystroke value types
+  instance.rs   one lumen for all windows: Unix socket IPC and daemon
+  update.rs     lumen update: lumen, its tools and their skills
+  config.rs     the config file and live inotify reload
   settings.rs   lumen settings: the config file in a menu
   slash.rs      /settings and the other words at a prompt that are lumen's
-  terminal.rs   a running terminal: the program, its PTY, its grid
-  pty.rs        the thread that reads what the program prints
-  graphics.rs   pictures: the kitty graphics protocol
-  element.rs    draws the grid
+  terminal.rs   a running terminal: PTY, grid, cached OSC 7 working directory
+  pty.rs        native openpty/fork, level-triggered reader, direct key writes
+  commands.rs   inline OSC 133 command marks and output extraction
+  graphics.rs   inline images: the kitty graphics protocol (RGBA8)
+  pulse.rs      in-process Linux /proc subtree CPU and memory monitor
+  element.rs    incremental dirty-row SSBO packer, blocks, ligatures, cursor glow
   view.rs       a terminal on screen: keyboard, mouse, selection, links, search
   links.rs      what a link leads to, and copying files
-  keys.rs       what a key press sends to the program
+  keys.rs       key encoding and kitty keyboard protocol
   mouse.rs      mouse reports for programs that ask for them
-  palette.rs    from the colors a program asks for to the theme's
-  workspace.rs  tabs and splits
-  actions.rs    everything a key can be bound to
-  lag.rs        a record of where the time goes from a key to its frame
+  palette.rs    packed RGBA color lookup tables and theme overrides
+  workspace.rs  tabs, recursive splits, CSD frame, gradients, wallpaper, notices
+  actions.rs    actions and multi-key chord bindings
+  lag.rs        key-to-frame recorder (--features lag)
+  phone/        keeper sessions and pairing (uses alacritty_terminal)
 ```
 
-The whole program is about 6,000 lines, and is meant to be read. See [Contributing](/docs/contributing/).
+The phone core (`crates/lumen-mobile`) and keeper (`src/phone/`) still use `alacritty_terminal` over SSH (`russh`). See [Contributing](/docs/contributing/).

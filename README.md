@@ -26,7 +26,7 @@ curl -fsSL https://vaspyyy.github.io/lumen/install.sh | sh
 
 From then on lumen updates itself, its tools (glint, crux, recap, seek, pulse, splice) and their agent skills once a day, in the background; `lumen update` does it by hand. See [Updates](https://vaspyyy.github.io/lumen/docs/install/#updates).
 
-Every [release](https://github.com/Vaspyyy/lumen/releases/latest) also has a package for Debian and Ubuntu (`.deb`), for Fedora and openSUSE (`.rpm`) and for Arch (`.pkg.tar.zst`). [Install](https://vaspyyy.github.io/lumen/docs/install/) has the commands for each, and says how to check what you fetched. lumen runs on Wayland and X11.
+Every [release](https://github.com/Vaspyyy/lumen/releases/latest) also has a package for Debian and Ubuntu (`.deb`), for Fedora and openSUSE (`.rpm`) and for Arch (`.pkg.tar.zst`). [Install](https://vaspyyy.github.io/lumen/docs/install/) has the commands for each, and says how to check what you fetched. lumen runs on Wayland with Vulkan.
 
 To build it yourself, with a recent Rust toolchain:
 
@@ -84,7 +84,7 @@ With the mouse: drag to select (double click selects a word, triple click a line
 | `Ctrl`+click | Opens it in its program |
 | Drag | Takes the file along: out of the window into another program (on Wayland), or onto a pane, which types its path |
 
-A click copies only what the text names: a link that says one thing and leads to another file is a link like any other. Other links a program prints (web pages, `file://` links from `ls --hyperlink`) open with `Ctrl`+click. Hold `Shift` to select text that is a link. Files dragged in from a file manager are typed as their paths. Copying files needs `wl-copy` (wl-clipboard) on Wayland and `xclip` on X11.
+A click copies only what the text names: a link that says one thing and leads to another file is a link like any other. Other links a program prints (web pages, `file://` links from `ls --hyperlink`) open with `Ctrl`+click. Hold `Shift` to select text that is a link. Files dragged in from a file manager are typed as their paths. Copying files needs `wl-copy` (wl-clipboard).
 
 **Images** a program sends with the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) are drawn in place and scroll with the text: `glint --thumbs`, `kitten icat`, and other programs that speak the protocol. lumen reads PNG and raw pixels, sent in the escape sequence or as a file, at their own size or fitted to a number of cells. A pane keeps up to 320 MB of pictures (the oldest go first), and one larger than 4096 pixels on a side is scaled down. Animations and placement by placeholder characters are not there yet.
 
@@ -161,29 +161,35 @@ The `[colors]` table has the same shape as Alacritty's (`primary`, `cursor`, `se
 
 ## How it works
 
-lumen is written in Rust. The terminal itself (escape sequences, the grid, scrollback, the PTY) is [alacritty_terminal](https://crates.io/crates/alacritty_terminal), the engine of Alacritty. The window and everything drawn in it is [GPUI](https://github.com/longbridge/gpui-fast), the UI framework of the Zed editor.
+lumen is written in Rust with a pure-Rust SIMD VT engine (`src/vt/`, 16-byte cells, inline `OSC 133` marks, sparse `RowExtra` tables), a native Wayland backend (`src/platform.rs`), direct `libfontconfig` + `swash` + selective `rustybuzz` text (`src/fonts.rs`), a direct `ash` Vulkan 1.2 cell-grid renderer (`src/render/`, 6 precompiled SPIR-V shaders), and in-process `/proc` telemetry (`src/pulse.rs`).
 
-An image occupies cells like text does. lumen marks each of those cells with a link of its own, so the grid scrolls, erases and overwrites an image without knowing what one is, and the drawing code looks the picture up by the mark.
+An image occupies cells like text does: each placed cell records its placement ID and tile coordinates in the row's sparse `RowExtra::images` side table, so the grid scrolls, reflows, erases and overwrites images alongside text without per-cell string allocations.
 
 ```
 src/
-  main.rs       command line, window
+  main.rs       command line, single-threaded polling event loop
+  platform.rs   native Wayland client, clipboard, DnD, IME, xkbcommon
+  render/       native ash Vulkan 1.2 renderer + 6 precompiled SPIR-V shaders
+  vt/           pure-Rust SIMD VT parser, 16-byte cell grid, reflow, selection
+  fonts.rs      dlopen libfontconfig, swash rasterizer, rustybuzz shaping, atlases
+  ui_types.rs   lightweight geometry, color and keystroke value types
   instance.rs   one lumen for all windows: launches and the daemon
   update.rs     lumen update: lumen, its tools and their skills at their newest releases
-  config.rs     the config file
+  config.rs     the config file and live inotify reload
   settings.rs   lumen settings: the config file in a menu
   slash.rs      /settings and the other words at a prompt that are lumen's
   terminal.rs   a running terminal: the program, its PTY, its grid
-  pty.rs        the thread that reads what the program prints and writes what is typed
-  graphics.rs   inline images: the kitty graphics protocol
-  element.rs    draws the grid
-  fonts.rs      which fonts the system has, so that none is asked for that is not there
+  pty.rs        native openpty/fork, level-triggered reader, direct key writes
+  commands.rs   inline OSC 133 command marks and output extraction
+  graphics.rs   inline images: the kitty graphics protocol (RGBA8)
+  pulse.rs      in-process Linux /proc subtree CPU and memory monitor
+  element.rs    incremental dirty-row SSBO packer, blocks, ligatures, cursor glow
   view.rs       a terminal on screen: keyboard, mouse, selection, clipboard, links, search
   links.rs      what a link leads to, and copying files
   keys.rs       what a key press sends to the program
   mouse.rs      mouse reports for programs that ask for them
   palette.rs    from the colors a program asks for to the theme's
-  workspace.rs  tabs and splits
+  workspace.rs  tabs, splits, CSD frame, gradients, background image
   actions.rs    everything a key can be bound to
   lag.rs        a record of where the time goes from a key to its frame (--features lag)
   phone/        the PC's side of the phone app: pairing, and the terminals the PC keeps
@@ -195,7 +201,7 @@ site/           the website: the front page, the docs, the release notes
 packaging/      what a release offers: the install script, the packages, the daemon's service and the update's timer; tools.txt, the tools lumen update keeps current
 ```
 
-The phone app has no terminal of its own design either: its core is the same `alacritty_terminal`, fed over SSH ([russh](https://crates.io/crates/russh)) by a terminal the PC keeps running (`lumen keeper`). The screen is drawn by the app, in Kotlin.
+The phone app (`crates/lumen-mobile` and `src/phone/`) still uses `alacritty_terminal`, fed over SSH ([russh](https://crates.io/crates/russh)) by `lumen keeper`, with its UI drawn in Kotlin.
 
 ## License
 

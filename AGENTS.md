@@ -27,4 +27,4 @@ scripts/lag.py before.jsonl after.jsonl # compares two records, one per build or
 - The recorder is `src/lag.rs`: its events, their fields and the scripted scenario (`SCENARIO`). Add an event there when a question needs one.
 - To compare against `main`, build it in a worktree of its own and run `scripts/lag.sh` there too.
 - A record of the user's own typing needs a real window: they run `LUMEN_LAG=<file> target/release/lumen` from a `--features lag` build, and you read the file with `scripts/lag.py`.
-- Frames about 33 ms apart mean GPUI is holding them back (a window without the focus, or the frame limits in `WindowOptions` in `src/main.rs`), not that drawing is slow.
+- Animations pace on Wayland `wl_surface.frame`; frames much slower than the display rate mean the compositor is throttling frame callbacks (e.g. unfocused or hidden window), not that drawing is slow.

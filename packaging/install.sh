@@ -249,7 +249,7 @@ not_loadable() {
     [ -n "$lister" ] || return 0
     known=$("$lister" -p 2>/dev/null) || return 0
     [ -n "$known" ] || return 0
-    for library in libvulkan.so.1 libEGL.so.1 libwayland-client.so.0; do
+    for library in libvulkan.so.1 libfontconfig.so.1; do
         case $known in
             *"$library"*) ;;
             *) printf '%s ' "$library" ;;
@@ -405,7 +405,7 @@ Nothing was installed."
     absent=$(not_loadable)
     if [ -n "$absent" ]; then
         say "Note: this system doesn't seem to have $absent"
-        say "lumen draws with Vulkan or EGL, and needs the Wayland library on Wayland. See $docs"
+        say "lumen draws with Vulkan and finds fonts through Fontconfig. See $docs"
     fi
 }
 

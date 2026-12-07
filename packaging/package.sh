@@ -98,21 +98,21 @@ if [ -z "$linked" ]; then
 fi
 
 mkdir "$deb/DEBIAN"
-# lumen loads Vulkan, EGL and Wayland when it starts: no tool finds those in the
-# program. It asks fontconfig's fc-match which fonts the system has.
+# lumen loads Vulkan and Fontconfig via dlopen when it starts: no tool finds
+# those in the program. Wayland and xkbcommon are linked directly ($linked).
 cat >"$deb/DEBIAN/control" <<EOF
 Package: lumen-terminal
 Version: $version-1
 Architecture: $(dpkg --print-architecture)
 Maintainer: Vaspyyy <Vaspyyy@users.noreply.github.com>
 Installed-Size: $size
-Depends: $linked, libvulkan1, libegl1, libwayland-client0, libwayland-egl1, fontconfig
-Recommends: wl-clipboard | xclip
+Depends: $linked, libvulkan1, libfontconfig1
+Recommends: wl-clipboard
 Section: x11
 Priority: optional
 Homepage: https://vaspyyy.github.io/lumen/
 Description: terminal emulator that understands what your tools print
- lumen is a GPU-rendered terminal for Linux, on Wayland and X11, with tabs
+ lumen is a Vulkan-rendered terminal for Linux on Wayland, with tabs
  and splits built in. A file name in a listing is the file: a click copies
  it, Ctrl+Click opens it. Pictures a program sends are drawn in place.
 EOF

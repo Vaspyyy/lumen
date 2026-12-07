@@ -123,8 +123,7 @@ Drop files from a file manager onto a pane, and their paths are typed there, quo
 
 Copying a file needs a small helper to hold the clipboard:
 
-- on Wayland: `wl-copy`, from the package `wl-clipboard`
-- on X11: `xclip`
+- `wl-copy`, from the package `wl-clipboard`
 
 Without it, lumen tells you which one is missing when you click a name.
 
@@ -138,6 +137,5 @@ A link can come from anywhere: from a file you print, from a server you are logg
 
 ## Not there yet
 
-- Dragging a file out of the window works on Wayland, not on X11.
 - A path over SSH names a file on the other machine. lumen looks for it on yours, and finds it only if the same file is there too.
 - Several files can't be selected and copied together.
