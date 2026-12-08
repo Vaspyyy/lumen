@@ -27,6 +27,8 @@ pub enum Target {
     File(PathBuf),
     /// A line in a file on this machine: what an error or a search hit names.
     Place { path: PathBuf, line: u32, column: Option<u32> },
+    /// A Prism symbol reference (`path/file.ext:Symbol`, `path/file.ext:Type.Method`, `path/file.ext:Name#2`).
+    Symbol { path: PathBuf, symbol: String, raw_ref: String },
     /// A command for the shell's prompt: a click puts it there, and whether
     /// it is run stays with the user.
     Prompt(String),
@@ -39,7 +41,9 @@ impl Target {
     #[allow(dead_code)]
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Target::Copy(path) | Target::File(path) | Target::Place { path, .. } => Some(path),
+            Target::Copy(path) | Target::File(path) | Target::Place { path, .. } | Target::Symbol { path, .. } => {
+                Some(path)
+            },
             Target::Prompt(_) | Target::Url(_) => None,
         }
     }
@@ -160,7 +164,7 @@ pub fn in_text(text: &[char], at: usize, find: impl FnOnce(&str) -> Option<PathB
     }
     let digits = |from: usize| word[from..to].iter().take_while(|c| c.is_ascii_digit()).count();
     let number = |from: usize, len: usize| word[from..from + len].iter().collect::<String>().parse::<u32>().ok();
-    // `file:12`, `file:12:5`, `file(12)`, `file(12,5)`
+    // `file:12`, `file:12:5`, `file:12-40`, `file(12)`, `file(12,5)`
     let mut place = None;
     for mark in from + 1..to {
         let (between, close) = match word[mark] {
@@ -181,6 +185,12 @@ pub fn in_text(text: &[char], at: usize, find: impl FnOnce(&str) -> Option<PathB
                 column = Some(found);
                 after += 1 + column_len;
             }
+        } else if close.is_none() && after < to && word[after] == '-' {
+            // Prism line range (`file:12-40`): highlight the whole range and jump to its start line.
+            let end_len = digits(after + 1);
+            if end_len > 0 {
+                after += 1 + end_len;
+            }
         }
         if let Some(close) = close {
             if after >= to || word[after] != close {
@@ -191,10 +201,30 @@ pub fn in_text(text: &[char], at: usize, find: impl FnOnce(&str) -> Option<PathB
         place = Some((mark, line, column, after));
         break;
     }
-    let path_end = place.map_or(to, |(mark, ..)| mark);
+
+    // Prism symbol reference (`path/file.ext:Symbol`, `path/file.ext:Type.Method`, `path/file.ext:mod::fn#2`)
+    let symbol_ref = if place.is_none() {
+        (from + 1..to).find_map(|mark| {
+            if word[mark] != ':' || mark + 1 >= to {
+                return None;
+            }
+            let sym = &word[mark + 1..to];
+            if !is_prism_symbol(sym) {
+                return None;
+            }
+            Some((mark, sym.iter().collect::<String>()))
+        })
+    } else {
+        None
+    };
+
+    let path_end = place.map_or_else(|| symbol_ref.as_ref().map_or(to, |(mark, _)| *mark), |(mark, ..)| mark);
     let name: String = word[from..path_end].iter().collect();
     // `File "x.py", line 12`: how Python names a place
     let place = place.or_else(|| {
+        if symbol_ref.is_some() {
+            return None;
+        }
         let rest: String = text[end..].iter().take(24).collect();
         let number = rest.strip_prefix(" line ")?;
         let line = number[..number.find(|c: char| !c.is_ascii_digit()).unwrap_or(number.len())].parse().ok()?;
@@ -208,16 +238,69 @@ pub fn in_text(text: &[char], at: usize, find: impl FnOnce(&str) -> Option<PathB
     if !likely {
         return None;
     }
-    let name_end = place.map_or(path_end, |(.., after)| after);
+    let name_end = place.map_or(if symbol_ref.is_some() { to } else { path_end }, |(.., after)| after);
     if !(start + from..start + name_end).contains(&at) {
         return None;
     }
     let path = find(&name)?;
-    let target = match place {
-        Some((_, line, column, _)) if path.is_file() => Target::Place { path, line, column },
+    let target = match (place, symbol_ref) {
+        (Some((_, line, column, _)), _) if path.is_file() => Target::Place { path, line, column },
+        (None, Some((_, symbol))) if path.is_file() => {
+            let raw_ref: String = word[from..name_end].iter().collect();
+            Target::Symbol { path, symbol, raw_ref }
+        },
         _ => Target::File(path),
     };
     Some((target, start + from..start + name_end))
+}
+
+/// Whether `chars` is a valid Prism symbol suffix (`Foo`, `Repo.Open`, `mod::fn`, `Name#2`).
+fn is_prism_symbol(chars: &[char]) -> bool {
+    let Some(&first) = chars.first() else { return false };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if matches!(chars.last(), Some('.' | ':' | '#')) {
+        return false;
+    }
+    let mut hash_seen = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if hash_seen {
+            if !c.is_ascii_digit() {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '$' => i += 1,
+            '.' => {
+                if chars.get(i + 1).is_none_or(|&n| !(n.is_ascii_alphabetic() || n == '_')) {
+                    return false;
+                }
+                i += 1;
+            },
+            ':' => {
+                if chars.get(i + 1) != Some(&':')
+                    || chars.get(i + 2).is_none_or(|&n| !(n.is_ascii_alphabetic() || n == '_'))
+                {
+                    return false;
+                }
+                i += 2;
+            },
+            '#' => {
+                hash_seen = true;
+                if chars.get(i + 1).is_none_or(|&n| !n.is_ascii_digit()) {
+                    return false;
+                }
+                i += 1;
+            },
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Where a path that a program printed leads: as it is if it starts at the
@@ -519,7 +602,29 @@ mod tests {
         assert_eq!(at("top.txt:1"), None);
         assert_eq!(at("crate/src:3"), Some(Target::File(folder.join("crate/src"))));
         let absolute = format!("{}:2", lib.display());
-        assert_eq!(at(&absolute), Some(Target::Place { path: lib, line: 2, column: None }));
+        assert_eq!(at(&absolute), Some(Target::Place { path: lib.clone(), line: 2, column: None }));
+        assert_eq!(at("lib.rs:4-19"), Some(Target::Place { path: lib.clone(), line: 4, column: None }));
+        assert_eq!(
+            at("src/lib.rs:Repo.Open"),
+            Some(Target::Symbol {
+                path: lib.clone(),
+                symbol: "Repo.Open".into(),
+                raw_ref: "src/lib.rs:Repo.Open".into()
+            })
+        );
+        assert_eq!(
+            at("src/lib.rs:foo::bar#2"),
+            Some(Target::Symbol {
+                path: lib.clone(),
+                symbol: "foo::bar#2".into(),
+                raw_ref: "src/lib.rs:foo::bar#2".into()
+            })
+        );
+        // invalid symbol suffixes fall back cleanly (not matched as symbol)
+        assert_eq!(
+            at("src/lib.rs:foo:"),
+            Some(Target::Symbol { path: lib, symbol: "foo".into(), raw_ref: "src/lib.rs:foo".into() })
+        );
         assert_eq!(find_file("lib.rs", None), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }

@@ -22,6 +22,7 @@ use crate::graphics::RenderImage;
 use crate::instance;
 use crate::links;
 use crate::platform::WindowId;
+use crate::prism;
 use crate::pty::WakeSignal;
 use crate::pulse::{self, Use};
 use crate::render::{FrameScene, GpuQuad, ImageDraw, Renderer, WindowTarget, quad_flag, quad_kind};
@@ -241,6 +242,7 @@ enum HitKind {
     TabClose(usize),
     NewTab,
     Machine,
+    Prism,
     Minimize,
     Maximize,
     Close,
@@ -527,6 +529,14 @@ impl Workspace {
         self.panes.values().any(|p| p.terminal.commands.lock().unwrap().running().is_some())
     }
 
+    pub fn active_cwd(&self) -> Option<PathBuf> {
+        self.active_pane().and_then(|p| p.terminal.cwd())
+    }
+
+    pub fn needs_prism(&self, config: &Config) -> bool {
+        config.tab_bar(self.tabs.len())
+    }
+
     pub fn sample_command_memory(&self, monitor: &pulse::Monitor) {
         for p in self.panes.values() {
             if let Some(u) = monitor.of(p.terminal.shell_pid()) {
@@ -714,6 +724,11 @@ impl Workspace {
                     ViewEvent::Edit { path, line, column } => {
                         self.open_in_editor(&path, line, column, config, fonts);
                     },
+                    ViewEvent::EditSymbol { path, symbol, raw_ref } => {
+                        let cwd = self.panes.get(&pid).and_then(|p| p.terminal.cwd());
+                        let line = prism::resolve_symbol_line(&path, &symbol, &raw_ref, cwd.as_deref());
+                        self.open_in_editor(&path, line, None, config, fonts);
+                    },
                     ViewEvent::Notify(note) => self.post_notification(pid, &note, config),
                     ViewEvent::Slash(Slash::Settings) => self.open_settings_tab(config, fonts),
                     ViewEvent::CopyClipboard(t) => actions.push(WindowAction::CopyClipboard(t)),
@@ -758,6 +773,7 @@ impl Workspace {
         (pulse_sync, actions)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_action(
         &mut self,
         action: Action,
@@ -765,6 +781,7 @@ impl Workspace {
         fonts: &FontSystem,
         renderer: &mut Renderer,
         pulse_monitor: &pulse::Monitor,
+        prism_monitor: &prism::Monitor,
         display_env: &GraphicalEnvironment,
     ) -> (bool, Vec<WindowAction>) {
         let mut actions = Vec::new();
@@ -795,12 +812,14 @@ impl Workspace {
                 if self.tabs.len() > 1 {
                     let next = (self.active + 1) % self.tabs.len();
                     self.activate_tab(next, config);
+                    pulse_sync = true;
                 }
             },
             Action::PreviousTab => {
                 if self.tabs.len() > 1 {
                     let prev = (self.active + self.tabs.len() - 1) % self.tabs.len();
                     self.activate_tab(prev, config);
+                    pulse_sync = true;
                 }
             },
             Action::MoveTabLeft => {
@@ -821,6 +840,7 @@ impl Workspace {
                 if !self.tabs.is_empty() {
                     let idx = if n >= 9 { self.tabs.len() - 1 } else { n.saturating_sub(1).min(self.tabs.len() - 1) };
                     self.activate_tab(idx, config);
+                    pulse_sync = true;
                 }
             },
             Action::SplitRight => {
@@ -867,6 +887,18 @@ impl Workspace {
                     }
                 } else {
                     self.set_notice("pulse is not installed".into());
+                }
+            },
+            Action::OpenPrism => {
+                if prism_monitor.program().is_some() {
+                    if let Some(pid) = self.active_pane_id()
+                        && let Some(pane) = self.panes.get_mut(&pid)
+                        && pane.send(b"prism\n".to_vec(), config)
+                    {
+                        self.mark_dirty();
+                    }
+                } else {
+                    self.set_notice("prism is not installed".into());
                 }
             },
             Action::Quit => actions.push(WindowAction::Quit),
@@ -1038,6 +1070,7 @@ impl Workspace {
         fonts: &FontSystem,
         renderer: &mut Renderer,
         pulse_monitor: &pulse::Monitor,
+        prism_monitor: &prism::Monitor,
         display_env: &GraphicalEnvironment,
     ) -> (bool, Vec<WindowAction>) {
         let pos = point(px(x), px(y));
@@ -1089,6 +1122,7 @@ impl Workspace {
                         if button == MouseButton::Left {
                             self.activate_tab(i, config);
                             self.tab_drag = Some((tab_id, x, false));
+                            pulse_sync = true;
                         } else if button == MouseButton::Middle {
                             self.close_tab_at(i, config, renderer);
                             pulse_sync = true;
@@ -1102,10 +1136,53 @@ impl Workspace {
                     return (pulse_sync, actions);
                 },
                 HitKind::NewTab if button == MouseButton::Left => {
-                    return self.handle_action(Action::NewTab, config, fonts, renderer, pulse_monitor, display_env);
+                    return self.handle_action(
+                        Action::NewTab,
+                        config,
+                        fonts,
+                        renderer,
+                        pulse_monitor,
+                        prism_monitor,
+                        display_env,
+                    );
                 },
                 HitKind::Machine if button == MouseButton::Left => {
-                    return self.handle_action(Action::OpenPulse, config, fonts, renderer, pulse_monitor, display_env);
+                    return self.handle_action(
+                        Action::OpenPulse,
+                        config,
+                        fonts,
+                        renderer,
+                        pulse_monitor,
+                        prism_monitor,
+                        display_env,
+                    );
+                },
+                HitKind::Prism if button == MouseButton::Left => {
+                    if modifiers.shift
+                        && let Some(cmd) = self
+                            .active_cwd()
+                            .as_deref()
+                            .and_then(|cwd| prism_monitor.of(Some(cwd)))
+                            .and_then(|snap| snap.primary_next_cmd())
+                            .map(str::to_string)
+                    {
+                        if let Some(pid) = self.active_pane_id()
+                            && let Some(pane) = self.panes.get_mut(&pid)
+                            && pane.send(cmd.into_bytes(), config)
+                        {
+                            self.mark_dirty();
+                        }
+                        return (false, actions);
+                    }
+                    return self.handle_action(
+                        Action::OpenPrism,
+                        config,
+                        fonts,
+                        renderer,
+                        pulse_monitor,
+                        prism_monitor,
+                        display_env,
+                    );
                 },
                 HitKind::Minimize if button == MouseButton::Left => {
                     actions.push(WindowAction::Minimize);
@@ -1206,6 +1283,7 @@ impl Workspace {
         fonts: &mut FontSystem,
         renderer: &mut Renderer,
         pulse_monitor: &pulse::Monitor,
+        prism_monitor: &prism::Monitor,
     ) -> Result<FrameScene, String> {
         let scale = self.scale.max(0.5);
         let w_log = self.width_log as f32;
@@ -1458,6 +1536,7 @@ impl Workspace {
                 config,
                 fonts,
                 pulse_monitor,
+                prism_monitor,
                 &mut quads,
             );
         }
@@ -1563,6 +1642,7 @@ impl Workspace {
         config: &Config,
         fonts: &mut FontSystem,
         pulse_monitor: &pulse::Monitor,
+        prism_monitor: &prism::Monitor,
         quads: &mut Vec<GpuQuad>,
     ) {
         let ui = config.ui();
@@ -1681,6 +1761,74 @@ impl Workspace {
                 tooltip: Some(vec![reading.line.clone(), reading.machine(), "click opens pulse".into()]),
             });
             right_x -= gap;
+        }
+
+        // Persistent Prism repo status pill (branch, changed symbol count, last crux verdict).
+        let active_cwd = self.active_cwd();
+        if let Some(snap) = prism_monitor.of(active_cwd.as_deref()) {
+            let label = snap.pill_label();
+            if !label.is_empty() {
+                let pill_font = (ui_size - 1.0).max(8.5);
+                let (glyphs, adv_px, asc_px, lh_px) = fonts.layout_ui_text(&label, pill_font, scale);
+                let pill_w = (10.0 + 6.0 + 6.0 + adv_px / scale + 10.0).min(190.0);
+                // Only draw when there is comfortable room left for tabs.
+                if right_x - pill_w > area.origin.x.0 + 140.0 {
+                    right_x -= pill_w;
+                    let b = Bounds::new(point(px(right_x), px(cy)), size(px(pill_w), px(btn_sz)));
+                    let hovered = mouse.is_some_and(|m| b.contains(m));
+                    let pill_bg = if hovered { ui.text.opacity(0.11) } else { ui.text.opacity(0.05) };
+                    quads.push(GpuQuad {
+                        rect: scale_rect(b, scale),
+                        clip: win_clip,
+                        color: pill_bg.pack_u32(),
+                        kind: quad_kind::RECT,
+                        flags: wflag,
+                        p0: (8.0 * scale).round(),
+                        ..GpuQuad::default()
+                    });
+                    let dot_c = if snap.last_run_failed() {
+                        config.colors.normal.red.hsla()
+                    } else if snap.last_run_ok() {
+                        config.colors.normal.green.hsla()
+                    } else if !snap.changed_symbols.is_empty() || snap.uncommitted_count > 0 {
+                        accent
+                    } else {
+                        ui.text.opacity(0.35)
+                    };
+                    let d = (6.0 * scale).round();
+                    let dx = ((b.origin.x.0 + 9.0) * scale).round();
+                    let dy = ((b.origin.y.0 + btn_sz * 0.5) * scale - d * 0.5).round();
+                    quads.push(GpuQuad {
+                        rect: [dx, dy, d, d],
+                        clip: win_clip,
+                        color: dot_c.pack_u32(),
+                        kind: quad_kind::RECT,
+                        flags: wflag,
+                        p0: d * 0.5,
+                        ..GpuQuad::default()
+                    });
+                    let text_c = ui.text.opacity(if hovered { 0.92 } else { 0.72 }).pack_u32();
+                    let gx0 = ((b.origin.x.0 + 21.0) * scale).round();
+                    let base_y = ((cy + btn_sz * 0.5) * scale - lh_px * 0.5 + asc_px).round();
+                    let pclip = [
+                        gx0.max(win_clip[0]),
+                        win_clip[1],
+                        ((b.right().0 - 8.0) * scale).round().min(win_clip[2]),
+                        win_clip[3],
+                    ];
+                    for sg in glyphs {
+                        push_atlas_quad(quads, (gx0 + sg.x_px).round(), base_y, sg.glyph, text_c, pclip, wflag);
+                    }
+                    let machine_line = pulse_monitor.reading().map(|r| r.machine());
+                    self.hits.push(HitBox {
+                        bounds: b,
+                        kind: HitKind::Prism,
+                        cursor: CursorStyle::PointingHand,
+                        tooltip: Some(snap.tooltip_lines(machine_line.as_deref())),
+                    });
+                    right_x -= gap;
+                }
+            }
         }
 
         // Tabs from left to right.
@@ -2108,6 +2256,11 @@ impl Workspace {
             match ev {
                 ViewEvent::Notice(msg) => self.set_notice(msg),
                 ViewEvent::Edit { path, line, column } => self.open_in_editor(&path, line, column, config, fonts),
+                ViewEvent::EditSymbol { path, symbol, raw_ref } => {
+                    let cwd = self.panes.get(&pid).and_then(|p| p.terminal.cwd());
+                    let line = prism::resolve_symbol_line(&path, &symbol, &raw_ref, cwd.as_deref());
+                    self.open_in_editor(&path, line, None, config, fonts);
+                },
                 ViewEvent::Slash(Slash::Settings) => self.open_settings_tab(config, fonts),
                 ViewEvent::CopyClipboard(t) => actions.push(WindowAction::CopyClipboard(t)),
                 ViewEvent::CopyPrimary(t) => actions.push(WindowAction::CopyPrimary(t)),

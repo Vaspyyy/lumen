@@ -40,6 +40,12 @@ pub enum ViewEvent {
         line: u32,
         column: Option<u32>,
     },
+    /// Open a Prism `path:Symbol` reference at its resolved definition line in the editor.
+    EditSymbol {
+        path: PathBuf,
+        symbol: String,
+        raw_ref: String,
+    },
     Notify(commands::Note),
     Slash(Slash),
     CopyClipboard(String),
@@ -496,11 +502,16 @@ impl TerminalView {
         self.mouse = Some(pos);
         self.modifiers = modifiers;
 
-        // Gutter OSC 133 command mark click: copies command output.
+        // Gutter OSC 133 command mark click: left-click copies output; Shift+click puts
+        // a Prism block's `next:` command (or original command) at the shell prompt.
         if button == MouseButton::Left
             && let Some(spot) = self.cache.mark_spots.iter().find(|s| s.bounds.contains(pos)).copied()
         {
-            self.copy_command_output(spot.id, out);
+            if modifiers.shift {
+                self.prompt_command_action(spot.id, out);
+            } else {
+                self.copy_command_output(spot.id, out);
+            }
             return false;
         }
 
@@ -604,7 +615,7 @@ impl TerminalView {
         if button == MouseButton::Left && self.armed {
             self.armed = false;
             if let Some(hover) = self.hover.clone() {
-                self.open_target(hover.target, out);
+                self.open_target(hover.target, modifiers, out);
                 return false;
             }
         }
@@ -688,21 +699,44 @@ impl TerminalView {
     /// Tooltip lines for a hovered OSC 133 command gutter mark or link.
     pub fn tooltip(&self, pulse_monitor: &pulse::Monitor) -> Option<Vec<String>> {
         if let Some(id) = self.hovered_mark {
-            let log = self.terminal.commands.lock().unwrap();
-            let cmd = log.get(id)?;
+            let (desc, peak, running, cmd_text) = {
+                let log = self.terminal.commands.lock().unwrap();
+                let cmd = log.get(id)?;
+                (cmd.describe(), cmd.peak(), matches!(cmd.status(), commands::Status::Running), cmd.text.clone())
+            };
             let mut lines = Vec::new();
-            if let Some(desc) = cmd.describe() {
+            let mut shift_hint: Option<String> = None;
+            if let Some(tool) = cmd_text.as_deref().and_then(crate::prism::classify_command) {
+                let (output_text, img_count) = self.command_block_output_and_images(id);
+                let summary = crate::prism::summarize_block(tool, &output_text, img_count);
+                if let Some(headline) = summary.headline {
+                    lines.push(format!("[{}] {headline}", tool.label()));
+                } else {
+                    lines.push(format!("[{}]", tool.label()));
+                }
+                lines.extend(summary.details);
+                if let Some(next) = summary.next_cmd {
+                    shift_hint = Some(format!("shift+click puts `{next}` at prompt"));
+                } else if let Some(ref raw) = cmd_text {
+                    let first_line = raw.lines().next().unwrap_or(raw).trim();
+                    if !first_line.is_empty() {
+                        shift_hint = Some("shift+click puts command at prompt".into());
+                    }
+                }
+            }
+            if let Some(desc) = desc {
                 lines.push(desc);
             }
-            if let Some(peak) = cmd.peak() {
+            if let Some(peak) = peak {
                 lines.push(format!("peak memory {}", pulse::bytes(peak)));
             }
-            if matches!(cmd.status(), commands::Status::Running)
-                && let Some(u) = pulse_monitor.of(self.terminal.shell_pid())
-            {
+            if running && let Some(u) = pulse_monitor.of(self.terminal.shell_pid()) {
                 lines.push(u.describe());
             }
             lines.push("click copies output".into());
+            if let Some(hint) = shift_hint {
+                lines.push(hint);
+            }
             return Some(lines);
         }
         if let Some(ref hover) = self.hover {
@@ -715,6 +749,9 @@ impl TerminalView {
                 },
                 Target::Place { path, line, column: None } if self.modifiers.control => {
                     return Some(vec![format!("{}:{line}", path.display())]);
+                },
+                Target::Symbol { raw_ref, .. } if self.modifiers.control => {
+                    return Some(vec![raw_ref.clone(), "click opens in editor · shift+click runs seek".into()]);
                 },
                 Target::File(path) if self.modifiers.control => return Some(vec![path.display().to_string()]),
                 _ => {},
@@ -896,22 +933,58 @@ impl TerminalView {
         }
     }
 
-    fn copy_command_output(&self, id: u32, out: &mut Vec<ViewEvent>) {
-        let text = {
-            let term = self.terminal.term.lock();
-            let top = term.topmost_line();
-            let mut found = None;
-            let mut l = term.bottommost_line();
-            while l >= top {
-                if commands::owner(&term, l) == Some(id) {
-                    found = commands::place_at(&term, l);
-                    break;
-                }
-                l -= 1;
+    fn command_block_output_and_images(&self, id: u32) -> (String, usize) {
+        let term = self.terminal.term.lock();
+        let top = term.topmost_line();
+        let mut found = None;
+        let mut l = term.bottommost_line();
+        while l >= top {
+            if commands::owner(&term, l) == Some(id) {
+                found = commands::place_at(&term, l);
+                break;
             }
-            found.and_then(|p| commands::output(&term, p).map(|lines| commands::text(&term, lines)))
+            l -= 1;
+        }
+        let Some(lines) = found.and_then(|p| commands::output(&term, p)) else {
+            return (String::new(), 0);
         };
-        if let Some(text) = text.filter(|t| !t.is_empty()) {
+        let text = commands::text(&term, lines);
+        let mut placements = std::collections::HashSet::new();
+        let mut line = lines.0;
+        while line <= lines.1 {
+            if let Some(row) = term.grid().get_row(line)
+                && let Some(extra) = row.extra.as_ref()
+            {
+                for &(_, ic) in &extra.images {
+                    placements.insert(ic.placement);
+                }
+            }
+            line += 1;
+        }
+        (text, placements.len())
+    }
+
+    fn prompt_command_action(&self, id: u32, out: &mut Vec<ViewEvent>) {
+        let cmd_text = {
+            let log = self.terminal.commands.lock().unwrap();
+            log.get(id).and_then(|c| c.text.clone())
+        };
+        let prompt_cmd = if let Some(tool) = cmd_text.as_deref().and_then(crate::prism::classify_command) {
+            let (output_text, img_count) = self.command_block_output_and_images(id);
+            crate::prism::summarize_block(tool, &output_text, img_count).next_cmd.or(cmd_text)
+        } else {
+            cmd_text
+        };
+        if let Some(cmd) =
+            prompt_cmd.map(|s| s.lines().next().unwrap_or(&s).trim().to_string()).filter(|s| !s.is_empty())
+        {
+            out.push(ViewEvent::PromptInsert(cmd));
+        }
+    }
+
+    fn copy_command_output(&self, id: u32, out: &mut Vec<ViewEvent>) {
+        let (text, _) = self.command_block_output_and_images(id);
+        if !text.is_empty() {
             out.push(ViewEvent::CopyClipboard(text));
             out.push(ViewEvent::Notice("Copied command output".into()));
         }
@@ -1011,7 +1084,7 @@ impl TerminalView {
         resolved
     }
 
-    fn open_target(&self, target: Target, out: &mut Vec<ViewEvent>) {
+    fn open_target(&self, target: Target, modifiers: Modifiers, out: &mut Vec<ViewEvent>) {
         match target {
             Target::Url(url) => {
                 let _ = std::process::Command::new("xdg-open")
@@ -1023,6 +1096,14 @@ impl TerminalView {
             },
             Target::Place { path, line, column } => {
                 out.push(ViewEvent::Edit { path, line, column });
+            },
+            Target::Symbol { path, symbol, raw_ref } => {
+                if modifiers.shift {
+                    let quoted = links::shell_quote(std::path::Path::new(&raw_ref));
+                    out.push(ViewEvent::PromptInsert(format!("seek {quoted}")));
+                } else {
+                    out.push(ViewEvent::EditSymbol { path, symbol, raw_ref });
+                }
             },
             Target::File(path) => {
                 let _ = std::process::Command::new("xdg-open")

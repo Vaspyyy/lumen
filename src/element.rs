@@ -619,7 +619,6 @@ pub fn build_pane(
             let accent = config.accent();
             let gutter_w_log = (origin_log.x.0 - params.bounds_logical.origin.x.0).max(0.0);
             let pill_w_px = (2.5 * scale).round().max(2.0);
-            let pill_x_px = (pane_px[0] + ((gutter_w_log * scale) - pill_w_px) * 0.5).max(pane_px[0] + 1.0);
             let mut r = 0usize;
             while r < use_rows {
                 let line = Line(top_line + r as i32);
@@ -640,26 +639,37 @@ pub fn build_pane(
                     });
                     if gutter_w_log >= 4.0 {
                         let hovered = params.hovered_mark == Some(id);
-                        let status = log.get(id).map(|cmd| cmd.status());
-                        let color = match status {
-                            Some(Status::Running) => accent.opacity(if hovered { 1.0 } else { 0.85 }),
-                            Some(Status::Ended(Some(code))) if code != 0 => {
-                                config.colors.normal.red.hsla().opacity(if hovered { 1.0 } else { 0.78 })
+                        let cmd = log.get(id);
+                        let status = cmd.map(|c| c.status());
+                        let prism_tool = cmd.and_then(|c| c.text.as_deref()).and_then(crate::prism::classify_command);
+                        let color = match (status, prism_tool) {
+                            (Some(Status::Running), _) => accent.opacity(if hovered { 1.0 } else { 0.85 }),
+                            (Some(Status::Ended(Some(code))), _) if code != 0 => {
+                                config.colors.normal.red.hsla().opacity(if hovered { 1.0 } else { 0.85 })
                             },
-                            Some(Status::Ended(_)) => ui.text.opacity(if hovered { 0.72 } else { 0.25 }),
+                            (Some(Status::Ended(Some(0))), Some(crate::prism::PrismTool::Crux)) => {
+                                config.colors.normal.green.hsla().opacity(if hovered { 1.0 } else { 0.72 })
+                            },
+                            (Some(Status::Ended(_)), Some(_)) => {
+                                config.colors.normal.cyan.hsla().opacity(if hovered { 0.95 } else { 0.52 })
+                            },
+                            (Some(Status::Ended(_)), None) => ui.text.opacity(if hovered { 0.72 } else { 0.25 }),
                             _ => ui.text.opacity(if hovered { 0.6 } else { 0.16 }),
                         };
+                        let bar_w_px =
+                            if prism_tool.is_some() { (3.0 * scale).round().max(pill_w_px) } else { pill_w_px };
+                        let bar_x_px = (pane_px[0] + ((gutter_w_log * scale) - bar_w_px) * 0.5).max(pane_px[0] + 1.0);
                         let inset = (3.0 * scale).min(cell_px[1] * 0.2);
                         let py0 = (origin_px[1] + start_r as f32 * cell_px[1] + inset).round();
                         let py1 = (origin_px[1] + (r + 1) as f32 * cell_px[1] - inset).round();
                         if py1 > py0 {
                             cache.pills.push(GpuQuad {
-                                rect: [pill_x_px, py0, pill_w_px, py1 - py0],
+                                rect: [bar_x_px, py0, bar_w_px, py1 - py0],
                                 clip: pane_clip,
                                 color: color.pack_u32(),
                                 kind: quad_kind::RECT,
                                 flags: wflag,
-                                p0: pill_w_px * 0.5,
+                                p0: bar_w_px * 0.5,
                                 ..GpuQuad::default()
                             });
                         }

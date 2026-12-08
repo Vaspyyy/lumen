@@ -37,6 +37,7 @@ pub enum Action {
     ToggleZoomPane,
     NewWindow,
     OpenPulse,
+    OpenPrism,
     Quit,
     /// Go to a tab by its place: 1 is the first, 9 the last.
     GoToTab(usize),
@@ -214,6 +215,7 @@ static NAMED: &[(&str, Make, Scope)] = &[
     ("zoom_pane", || Action::ToggleZoomPane, Scope::Window),
     ("new_window", || Action::NewWindow, Scope::Window),
     ("open_pulse", || Action::OpenPulse, Scope::Window),
+    ("open_prism", || Action::OpenPrism, Scope::Window),
     ("quit", || Action::Quit, Scope::Window),
 ];
 

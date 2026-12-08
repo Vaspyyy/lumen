@@ -17,6 +17,7 @@ mod mouse;
 mod palette;
 mod phone;
 mod platform;
+mod prism;
 mod pty;
 mod pulse;
 mod queries;
@@ -241,6 +242,7 @@ struct AppState {
     renderer: Option<Renderer>,
     fonts: FontSystem,
     pulse: pulse::Monitor,
+    prism: prism::Monitor,
     windows: HashMap<WindowId, Workspace>,
     recent: Vec<WindowId>,
     inbox: Option<instance::Inbox>,
@@ -276,6 +278,7 @@ impl AppState {
         }
         self.renderer = None;
         self.pulse.pause();
+        self.prism.pause();
         render::prewarm();
     }
 
@@ -340,10 +343,14 @@ impl AppState {
         let pane_id = ws.active_pane_id().unwrap_or(0);
         let pids = ws.shell_pids();
         let needed = ws.needs_pulse(&self.config);
+        let prism_cwd = ws.active_cwd();
+        let prism_needed = ws.needs_prism(&self.config);
         self.windows.insert(wid, ws);
         self.note_active(wid);
         self.pulse.sync_window(wid, pids, needed);
         self.pulse.arm_after_first_frame();
+        self.prism.sync_window(wid, prism_cwd, prism_needed);
+        self.prism.arm_after_first_frame();
         Ok((wid, pane_id))
     }
 
@@ -359,6 +366,7 @@ impl AppState {
             }
             self.recent.retain(|&id| id != wid);
             self.pulse.forget(wid);
+            self.prism.forget(wid);
         }
         if self.windows.is_empty() {
             if self.daemon {
@@ -386,6 +394,11 @@ impl AppState {
     fn sync_pulse_window(&mut self, wid: WindowId) {
         if let Some(ws) = self.windows.get(&wid) {
             self.pulse.sync_window(wid, ws.shell_pids(), ws.needs_pulse(&self.config));
+            let cwd = ws.active_cwd();
+            if let Some(ref dir) = cwd {
+                self.prism.invalidate(dir);
+            }
+            self.prism.sync_window(wid, cwd, ws.needs_prism(&self.config));
         }
     }
 
@@ -639,8 +652,15 @@ impl AppState {
                     MatchResult::Matched(action) => {
                         let Some(renderer) = self.renderer.as_mut() else { return };
                         let Some(ws) = self.windows.get_mut(&window) else { return };
-                        let (ps, acts) =
-                            ws.handle_action(action, &self.config, &self.fonts, renderer, &self.pulse, &display_env);
+                        let (ps, acts) = ws.handle_action(
+                            action,
+                            &self.config,
+                            &self.fonts,
+                            renderer,
+                            &self.pulse,
+                            &self.prism,
+                            &display_env,
+                        );
                         if ps {
                             self.sync_pulse_window(window);
                         }
@@ -706,6 +726,7 @@ impl AppState {
                     &self.fonts,
                     renderer,
                     &self.pulse,
+                    &self.prism,
                     &display_env,
                 );
                 if ps {
@@ -794,7 +815,7 @@ impl AppState {
                 disp.set_blur(wid, blur.0, blur.1);
             }
 
-            let scene = match ws.build_scene(now, &self.config, &mut self.fonts, renderer, &self.pulse) {
+            let scene = match ws.build_scene(now, &self.config, &mut self.fonts, renderer, &self.pulse, &self.prism) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("lumen: scene build failed: {e}");
@@ -851,6 +872,9 @@ impl AppState {
 
     fn nearest_deadline(&self) -> Option<Instant> {
         let mut best = self.pulse.next_deadline();
+        if let Some(d) = self.prism.next_deadline() {
+            best = Some(best.map_or(d, |b| b.min(d)));
+        }
         if let Some(ref disp) = self.display
             && let Some(d) = disp.next_deadline()
         {
@@ -994,6 +1018,14 @@ impl AppState {
             }
             lag::poll_span(t_pulse, Instant::now(), "src/pulse.rs:sample");
 
+            if self.prism.tick(now) {
+                for ws in self.windows.values_mut() {
+                    if ws.needs_prism(&self.config) {
+                        ws.mark_dirty();
+                    }
+                }
+            }
+
             for ws in self.windows.values_mut() {
                 ws.tick(now, &self.config, &self.fonts);
             }
@@ -1123,6 +1155,7 @@ fn main() {
     let inbox = if !measuring { instance::serve(wake.clone()) } else { None };
     let keymap = KeyMap::from_config(&config);
     let pulse = pulse::Monitor::new(&config);
+    let prism = prism::Monitor::new();
 
     let mut app = AppState {
         daemon,
@@ -1135,6 +1168,7 @@ fn main() {
         renderer: None,
         fonts,
         pulse,
+        prism,
         windows: HashMap::new(),
         recent: Vec::new(),
         inbox,
