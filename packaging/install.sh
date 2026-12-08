@@ -351,6 +351,38 @@ install_updates() {
     fi
 }
 
+# 0.9 dropped X11. Keep an existing legacy install if the current
+# environment cannot identify a Wayland socket. A systemd timer might not
+# inherit the desktop environment; in that case the user can update by hand.
+wayland_only_version() {
+    case $1 in
+        0.9.* | 0.[1-9][0-9]*.* | [1-9]*.*.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+wayland_session() {
+    [ "${XDG_SESSION_TYPE:-}" != x11 ] || return 1
+    case ${WAYLAND_DISPLAY:-} in
+        /*) [ -S "$WAYLAND_DISPLAY" ] ;;
+        '') return 1 ;;
+        *) case ${XDG_RUNTIME_DIR:-} in
+               /*) [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] ;;
+               *) return 1 ;;
+           esac ;;
+    esac
+}
+
+guard_wayland_upgrade() {
+    [ -e "$bin_dir/lumen" ] && wayland_only_version "$version" || return 0
+    installed_version=$("$bin_dir/lumen" --version 2>/dev/null) || installed_version=
+    installed_version=${installed_version#lumen }
+    wayland_only_version "$installed_version" && return 0
+    wayland_session && return 0
+    die "Update skipped: lumen $version requires Wayland.
+Your existing lumen install is unchanged. Switch to a Wayland session and run lumen update manually."
+}
+
 # Installs the release that is unpacked in $1.
 install_from() {
     "$1/lumen" --version >/dev/null 2>&1 || cannot_start "$1/lumen"
@@ -366,6 +398,8 @@ Nothing was installed. LUMEN_BIN_DIR names another folder for this lumen."
         die "$entry belongs to another program of the same name, and it stays as it is.
 Nothing was installed."
     fi
+
+    guard_wayland_upgrade
 
     # A lumen that is running keeps the program it was started from: the new
     # one is put beside it and then takes its name.
