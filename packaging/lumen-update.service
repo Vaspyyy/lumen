@@ -1,4 +1,4 @@
-# Updates lumen and the tools made for it (glint, crux, recap, seek, pulse) to
+# Updates lumen and the tools made for it (prism and pulse) to
 # their newest releases. lumen-update.timer starts it once a day.
 #
 # packaging/install.sh and scripts/install.sh install it with the path to

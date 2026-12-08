@@ -7,12 +7,13 @@
 //! /usr, which root owns) is left to the package manager, and its owner is
 //! told once per version. A build in a cargo target folder is left alone.
 //!
-//! The tools (glint, crux, recap, seek, pulse) are installed with `go
-//! install`, and updated the same way, each into the folder its program file
-//! is in. Only the ones that are installed, that Go built from their module,
-//! are updated, and only where Go is. Their newest version is the one `go
-//! list` names, through the user's own GOPROXY, which is what `go install`
-//! takes.
+//! The tools (prism — bundling glint, seek, recap, crux, splice, peek, lens,
+//! pack — and pulse) are installed with `go install`, and updated the same way,
+//! each into the folder its program file is in. After updating prism, lumen runs
+//! `prism install-links` to keep the tool symlinks up to date. Only the ones that
+//! are installed, that Go built from their module, are updated, and only where Go
+//! is. Their newest version is the one `go list` names, through the user's own
+//! GOPROXY, which is what `go install` takes.
 //!
 //! Nothing is ever replaced by an older version. `lumen-update.timer` runs
 //! this once a day, with `--notify`, at the lowest priority. When only the
@@ -33,9 +34,9 @@ use sha2::{Digest, Sha256};
 
 pub const USAGE: &str = "\
 UPDATES
-    lumen update                        bring lumen, the tools made for it (glint, crux,
-                                        recap, seek, pulse and any later ones) and their
-                                        agent skills to their newest releases; a systemd
+    lumen update                        bring lumen, the tools made for it (prism and
+                                        pulse, plus any later ones) and their agent
+                                        skills to their newest releases; a systemd
                                         timer does it once a day
     lumen update --check                only say what is out
 ";
@@ -47,7 +48,10 @@ const PROXY: &str = "https://proxy.golang.org/github.com/!vaspyyy";
 const DOCS: &str = "https://vaspyyy.github.io/lumen/docs/install/#updates";
 /// The tools made for lumen, as this lumen knows them: the list in lumen's repository
 /// ([`TOOL_LIST`]) has the say, so that a new tool is updated without a new lumen.
-const TOOLS: &[&str] = &["glint", "crux", "recap", "seek", "pulse", "splice"];
+const TOOLS: &[&str] = &["prism", "pulse"];
+/// The sub-tools bundled inside the multicall `prism` binary, whose skills live at
+/// `tools/<name>/skill/SKILL.md` inside `github.com/Vaspyyy/prism`.
+const PRISM_SUBTOOLS: &[&str] = &["glint", "seek", "recap", "crux", "splice", "peek", "lens", "pack"];
 const TOOL_LIST: &str = "https://raw.githubusercontent.com/Vaspyyy/lumen/main/packaging/tools.txt";
 /// How the list of tools starts.
 const LIST_HEADER: &str = "# The tools made for lumen";
@@ -242,7 +246,7 @@ fn update(how: How) -> i32 {
     let go = find("go", &go_folders()).first().cloned();
     for tool in tools() {
         if let Some(now) = update_tool(&tool, go.as_deref(), how, &mut told, &mut report) {
-            update_skill(&tool, &now, go.as_deref(), how, &mut told, &mut report);
+            update_skills_for(&tool, &now, go.as_deref(), how, &mut told, &mut report);
         }
     }
     if how == How::Timer {
@@ -599,6 +603,22 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The Go package path passed to `go install` for a tool: `prism`'s multicall
+/// binary lives under `./cmd/prism`, while single-binary tools sit at the module root.
+fn install_package(tool: &str) -> String {
+    if tool == "prism" { format!("github.com/Vaspyyy/{tool}/cmd/{tool}") } else { format!("github.com/Vaspyyy/{tool}") }
+}
+
+/// The relative path of a skill file inside `repo`: standalone tools put it at
+/// `skill/SKILL.md`, while tools bundled inside `prism` put it at `tools/<name>/skill/SKILL.md`.
+fn skill_rel_path(repo: &str, skill_name: &str) -> String {
+    if repo == "prism" && skill_name != "prism" {
+        format!("tools/{skill_name}/skill/SKILL.md")
+    } else {
+        "skill/SKILL.md".to_string()
+    }
+}
+
 /// Updates a tool where it is installed, and gives the version it is at then.
 fn update_tool(tool: &str, go: Option<&Path>, how: How, told: &mut Told, report: &mut Report) -> Option<Version> {
     // a tool that isn't installed stays so, and so does another program of its name
@@ -644,8 +664,9 @@ fn update_tool(tool: &str, go: Option<&Path>, how: How, told: &mut Told, report:
         println!("{tool} {ours} → {newest}");
         return Some(ours);
     }
+    let target = format!("{}@{tag}", install_package(tool));
     let installed = Command::new(go)
-        .args(["install", &format!("github.com/Vaspyyy/{tool}@{tag}")])
+        .args(["install", &target])
         // into the folder the tool's file is in, not wherever Go puts programs by default
         .env("GOBIN", &folder)
         .current_dir("/")
@@ -656,6 +677,15 @@ fn update_tool(tool: &str, go: Option<&Path>, how: How, told: &mut Told, report:
         Ok(output)
             if output.status.success() && tool_version(tool, &program, Some(go)).is_some_and(|now| now >= newest) =>
         {
+            if tool == "prism" {
+                let _ = Command::new(&program)
+                    .args(["install-links", "--dir"])
+                    .arg(&folder)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             println!("{tool} {ours} → {newest}");
             report.updated.push(format!("{tool} {ours} → {newest}"));
             return Some(newest);
@@ -716,16 +746,34 @@ fn skill_folders() -> Vec<PathBuf> {
     .collect()
 }
 
+/// Updates agent skills for `tool` (and for `prism`, any installed sub-tool skills).
+fn update_skills_for(tool: &str, now: &Version, go: Option<&Path>, how: How, told: &mut Told, report: &mut Report) {
+    update_skill(tool, tool, now, go, how, told, report);
+    if tool == "prism" {
+        for subtool in PRISM_SUBTOOLS {
+            update_skill(tool, subtool, now, go, how, told, report);
+        }
+    }
+}
+
 /// Brings a tool's agent skill, wherever an agent has one, to the skill of the tool's
 /// version `now`. Only a skill that is the one of a release is replaced: one changed by
 /// hand stays as it is.
-fn update_skill(tool: &str, now: &Version, go: Option<&Path>, how: How, told: &mut Told, report: &mut Report) {
+fn update_skill(
+    repo: &str,
+    skill_name: &str,
+    now: &Version,
+    go: Option<&Path>,
+    how: How,
+    told: &mut Told,
+    report: &mut Report,
+) {
     // as the files are: links followed, so that a home behind a link is known as one
     let home = dirs::home_dir().map(|home| std::fs::canonicalize(&home).unwrap_or(home)).unwrap_or_default();
     let mut seen = BTreeSet::new();
     let files: Vec<PathBuf> = skill_folders()
         .into_iter()
-        .map(|dir| dir.join(tool).join("SKILL.md"))
+        .map(|dir| dir.join(skill_name).join("SKILL.md"))
         .filter(|file| file.is_file())
         // links followed, so that a skill linked from another agent's folder is one file
         .map(|file| std::fs::canonicalize(&file).unwrap_or(file))
@@ -739,8 +787,8 @@ fn update_skill(tool: &str, now: &Version, go: Option<&Path>, how: How, told: &m
     }
     let cache = module_cache(go);
     // a version without a skill, or one that can't be fetched now: next time
-    let Some(wanted) = skill_of(tool, now, cache.as_deref()) else { return };
-    let mut released = cached_skills(tool, cache.as_deref());
+    let Some(wanted) = skill_of(repo, skill_name, now, cache.as_deref()) else { return };
+    let mut released = cached_skills(repo, skill_name, cache.as_deref());
     let mut looked_up = false;
     let mut updated = false;
     for file in files {
@@ -753,11 +801,11 @@ fn update_skill(tool: &str, now: &Version, go: Option<&Path>, how: How, told: &m
             && have != wanted
             && !released.contains(&have)
         {
-            let mark = format!("{tool}'s skill {} is no release's", hex(&Sha256::digest(&have)));
+            let mark = format!("{skill_name}'s skill {} is no release's", hex(&Sha256::digest(&have)));
             if !told.knows(&mark) {
                 looked_up = true;
                 // where one couldn't be fetched, it is looked up again next time
-                if let Some(skills) = release_skills(tool, go, cache.as_deref()) {
+                if let Some(skills) = release_skills(repo, skill_name, go, cache.as_deref()) {
                     released.extend(skills);
                     if !released.contains(&have) && how != How::Check {
                         told.note(mark);
@@ -769,30 +817,32 @@ fn update_skill(tool: &str, now: &Version, go: Option<&Path>, how: How, told: &m
             Skill::Current => {},
             Skill::Changed => {
                 println!(
-                    "{tool}'s skill in {} isn't one lumen knows from a release, so it stays as it is",
+                    "{skill_name}'s skill in {} isn't one lumen knows from a release, so it stays as it is",
                     file.display()
                 )
             },
             Skill::Pinned => {
-                println!("{tool}'s skill in {} is not yours to write, so it stays as it is", file.display())
+                println!("{skill_name}'s skill in {} is not yours to write, so it stays as it is", file.display())
             },
-            Skill::Old => println!("{tool}'s skill in {} → {now}", file.display()),
+            Skill::Old => println!("{skill_name}'s skill in {} → {now}", file.display()),
             Skill::Replaced => {
-                println!("{tool}'s skill in {} → {now}", file.display());
+                println!("{skill_name}'s skill in {} → {now}", file.display());
                 updated = true;
             },
             Skill::Failed(why) => {
-                eprintln!("lumen: can't write {tool}'s skill in {}: {why}", file.display());
-                let key = format!("{tool}'s skill {now} not written: {}", file.display());
+                eprintln!("lumen: can't write {skill_name}'s skill in {}: {why}", file.display());
+                let key = format!("{skill_name}'s skill {now} not written: {}", file.display());
                 if how == How::ByHand {
                     told.note(key.clone());
                 }
-                report.waiting.push((key, format!("{tool}'s skill in {} can't be updated: {why}", file.display())));
+                report
+                    .waiting
+                    .push((key, format!("{skill_name}'s skill in {} can't be updated: {why}", file.display())));
             },
         }
     }
     if updated {
-        report.updated.push(format!("{tool}'s skill → {now}"));
+        report.updated.push(format!("{skill_name}'s skill → {now}"));
     }
 }
 
@@ -886,19 +936,20 @@ fn module_cache(go: Option<&Path>) -> Option<PathBuf> {
 
 /// The skill of a tool's version: from Go's module cache, or fetched by its tag. None
 /// for a version without one, or one that can't be fetched now.
-fn skill_of(tool: &str, version: &Version, cache: Option<&Path>) -> Option<Vec<u8>> {
-    skill_at(tool, &format!("v{version}"), cache).ok().flatten()
+fn skill_of(repo: &str, skill_name: &str, version: &Version, cache: Option<&Path>) -> Option<Vec<u8>> {
+    skill_at(repo, skill_name, &format!("v{version}"), cache).ok().flatten()
 }
 
 /// The skill of a tool at a tag: Ok(None) for a tag without one, Err where it couldn't be
 /// fetched.
-fn skill_at(tool: &str, tag: &str, cache: Option<&Path>) -> Result<Option<Vec<u8>>, Failure> {
+fn skill_at(repo: &str, skill_name: &str, tag: &str, cache: Option<&Path>) -> Result<Option<Vec<u8>>, Failure> {
+    let rel = skill_rel_path(repo, skill_name);
     if let Some(cache) = cache
-        && let Ok(skill) = std::fs::read(cache.join(format!("github.com/!vaspyyy/{tool}@{tag}/skill/SKILL.md")))
+        && let Ok(skill) = std::fs::read(cache.join(format!("github.com/!vaspyyy/{repo}@{tag}/{rel}")))
     {
         return Ok(Some(skill));
     }
-    match fetch_small(&format!("{RAW}/{tool}/{tag}/skill/SKILL.md")) {
+    match fetch_small(&format!("{RAW}/{repo}/{tag}/{rel}")) {
         Ok(skill) => Ok(Some(skill)),
         Err(Failure::Lasting(_)) => Ok(None),
         Err(failure) => Err(failure),
@@ -907,46 +958,47 @@ fn skill_at(tool: &str, tag: &str, cache: Option<&Path>) -> Result<Option<Vec<u8
 
 /// The skills of all the tool's releases, pre-releases too, from its list of tags (Go's,
 /// or the Go proxy's). None where the list or one of them couldn't be fetched.
-fn release_skills(tool: &str, go: Option<&Path>, cache: Option<&Path>) -> Option<Vec<Vec<u8>>> {
+fn release_skills(repo: &str, skill_name: &str, go: Option<&Path>, cache: Option<&Path>) -> Option<Vec<Vec<u8>>> {
     let tags: Vec<String> = match go {
         Some(go) => {
             let output = Command::new(go)
-                .args(["list", "-m", "-versions", &format!("github.com/Vaspyyy/{tool}")])
+                .args(["list", "-m", "-versions", &format!("github.com/Vaspyyy/{repo}")])
                 .current_dir("/")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output()
                 .ok()
                 .filter(|output| output.status.success())?;
-            // "github.com/Vaspyyy/glint v0.1.0 v0.2.0 …"
+            // "github.com/Vaspyyy/prism v0.1.0 v0.2.0 …"
             String::from_utf8_lossy(&output.stdout).split_whitespace().skip(1).map(str::to_string).collect()
         },
-        None => String::from_utf8_lossy(&fetch_small(&format!("{PROXY}/{tool}/@v/list")).ok()?)
+        None => String::from_utf8_lossy(&fetch_small(&format!("{PROXY}/{repo}/@v/list")).ok()?)
             .split_whitespace()
             .map(str::to_string)
             .collect(),
     };
     let mut skills = Vec::new();
     for tag in tags.iter().filter(|tag| Version::parse(tag).is_some() && !pseudo(tag)) {
-        skills.extend(skill_at(tool, tag, cache).ok()?);
+        skills.extend(skill_at(repo, skill_name, tag, cache).ok()?);
     }
     Some(skills)
 }
 
 /// The skills of every release of a tool in Go's module cache (not of commits without a
 /// tag, which `go install …@main` leaves there too).
-fn cached_skills(tool: &str, cache: Option<&Path>) -> Vec<Vec<u8>> {
+fn cached_skills(repo: &str, skill_name: &str, cache: Option<&Path>) -> Vec<Vec<u8>> {
     let Some(entries) = cache.and_then(|cache| std::fs::read_dir(cache.join("github.com/!vaspyyy")).ok()) else {
         return Vec::new();
     };
-    let prefix = format!("{tool}@");
+    let rel = skill_rel_path(repo, skill_name);
+    let prefix = format!("{repo}@");
     entries
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             name.strip_prefix(&prefix).is_some_and(|tag| !pseudo(tag))
         })
-        .filter_map(|entry| std::fs::read(entry.path().join("skill/SKILL.md")).ok())
+        .filter_map(|entry| std::fs::read(entry.path().join(&rel)).ok())
         .collect()
 }
 
@@ -978,13 +1030,15 @@ fn tool_version(tool: &str, program: &Path, go: Option<&Path>) -> Option<Version
     let output = Command::new(go).args(["version", "-m"]).arg(program).stderr(Stdio::null()).output().ok()?;
     let info = String::from_utf8_lossy(&output.stdout);
     let module = format!("github.com/Vaspyyy/{tool}");
+    let install_pkg = install_package(tool);
     let field = |name: &str| {
         info.lines().find_map(|line| {
             let mut fields = line.split_whitespace();
             (fields.next() == Some(name)).then(|| fields.collect::<Vec<_>>())
         })
     };
-    if field("path")?.first() != Some(&module.as_str()) {
+    let path = field("path")?.first().copied()?;
+    if path != module && path != install_pkg {
         return None;
     }
     field("mod").and_then(|fields| fields.get(1).and_then(|version| Version::parse(version))).or_else(|| said(program))
@@ -1216,5 +1270,14 @@ mod tests {
     fn the_last_lines_are_what_went_wrong() {
         let said = b"go: downloading a\ngo: downloading b\n\nerror one\nerror two\n";
         assert_eq!(last_lines(said), "go: downloading b / error one / error two");
+    }
+
+    #[test]
+    fn prism_install_package_and_subtool_skills() {
+        assert_eq!(install_package("prism"), "github.com/Vaspyyy/prism/cmd/prism");
+        assert_eq!(install_package("pulse"), "github.com/Vaspyyy/pulse");
+        assert_eq!(skill_rel_path("prism", "glint"), "tools/glint/skill/SKILL.md");
+        assert_eq!(skill_rel_path("prism", "prism"), "skill/SKILL.md");
+        assert_eq!(skill_rel_path("pulse", "pulse"), "skill/SKILL.md");
     }
 }
