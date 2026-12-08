@@ -51,7 +51,8 @@ const DOCS: &str = "https://vaspyyy.github.io/lumen/docs/install/#updates";
 const TOOLS: &[&str] = &["prism", "pulse"];
 /// The sub-tools bundled inside the multicall `prism` binary, whose skills live at
 /// `tools/<name>/skill/SKILL.md` inside `github.com/Vaspyyy/prism`.
-const PRISM_SUBTOOLS: &[&str] = &["glint", "seek", "recap", "crux", "splice", "peek", "lens", "pack"];
+const PRISM_SUBTOOLS: &[&str] =
+    &["glint", "seek", "recap", "crux", "splice", "peek", "lens", "pack", "doc", "pr", "probe", "trace"];
 const TOOL_LIST: &str = "https://raw.githubusercontent.com/Vaspyyy/lumen/main/packaging/tools.txt";
 /// How the list of tools starts.
 const LIST_HEADER: &str = "# The tools made for lumen";

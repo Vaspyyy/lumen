@@ -627,6 +627,10 @@ pub enum PrismTool {
     Peek,
     Splice,
     Pack,
+    Doc,
+    Pr,
+    Probe,
+    Trace,
 }
 
 impl PrismTool {
@@ -641,6 +645,10 @@ impl PrismTool {
             PrismTool::Peek => "peek",
             PrismTool::Splice => "splice",
             PrismTool::Pack => "pack",
+            PrismTool::Doc => "doc",
+            PrismTool::Pr => "pr",
+            PrismTool::Probe => "probe",
+            PrismTool::Trace => "trace",
         }
     }
 }
@@ -680,6 +688,10 @@ pub fn classify_command(text: &str) -> Option<PrismTool> {
             Some("peek") => Some(PrismTool::Peek),
             Some("splice") => Some(PrismTool::Splice),
             Some("pack") => Some(PrismTool::Pack),
+            Some("doc") => Some(PrismTool::Doc),
+            Some("pr") | Some("forge") => Some(PrismTool::Pr),
+            Some("probe") => Some(PrismTool::Probe),
+            Some("trace") => Some(PrismTool::Trace),
             _ => Some(PrismTool::Prism),
         },
         _ => None,
@@ -760,7 +772,15 @@ pub fn summarize_block(tool: PrismTool, output: &str, image_count: usize) -> Blo
                     details.push(truncate_chars(line, 64));
                 }
             },
-            PrismTool::Seek | PrismTool::Peek | PrismTool::Splice | PrismTool::Pack | PrismTool::Prism => {
+            PrismTool::Seek
+            | PrismTool::Peek
+            | PrismTool::Splice
+            | PrismTool::Pack
+            | PrismTool::Doc
+            | PrismTool::Pr
+            | PrismTool::Probe
+            | PrismTool::Trace
+            | PrismTool::Prism => {
                 if headline.is_none() {
                     headline = Some(truncate_chars(line, 68));
                 } else if details.len() < 2 {
@@ -850,6 +870,11 @@ mod tests {
         assert_eq!(classify_command("prism"), Some(PrismTool::Prism));
         assert_eq!(classify_command("glint -A ."), Some(PrismTool::Glint));
         assert_eq!(classify_command("lens diff a.png b.png"), Some(PrismTool::Lens));
+        assert_eq!(classify_command("prism doc net/http Request"), Some(PrismTool::Doc));
+        assert_eq!(classify_command("prism pr 42"), Some(PrismTool::Pr));
+        assert_eq!(classify_command("prism forge 42"), Some(PrismTool::Pr));
+        assert_eq!(classify_command("prism probe ports"), Some(PrismTool::Probe));
+        assert_eq!(classify_command("prism trace compare 'a' 'b'"), Some(PrismTool::Trace));
         assert_eq!(classify_command("cargo test"), None);
     }
 
