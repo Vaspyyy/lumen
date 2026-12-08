@@ -26,6 +26,10 @@ use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_cursor::CursorTheme;
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape as CursorShape, WpCursorShapeDeviceV1,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
@@ -196,6 +200,7 @@ impl WaylandDisplay {
         let activation: Option<XdgActivationV1> = globals.bind(&qh, 1..=1, ()).ok();
         let blur_mgr: Option<OrgKdeKwinBlurManager> = globals.bind(&qh, 1..=1, ()).ok();
         let text_input_mgr: Option<ZwpTextInputManagerV3> = globals.bind(&qh, 1..=1, ()).ok();
+        let cursor_shape_mgr: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=2, ()).ok();
 
         let data_device = seat.as_ref().and_then(|s| data_mgr.as_ref().map(|m| m.get_data_device(s, &qh, ())));
         let primary_device = seat.as_ref().and_then(|s| primary_mgr.as_ref().map(|m| m.get_device(s, &qh, ())));
@@ -229,6 +234,8 @@ impl WaylandDisplay {
             activation,
             blur_mgr,
             text_input,
+            cursor_shape_mgr,
+            cursor_shape_device: None,
             keyboard: None,
             pointer: None,
             outputs,
@@ -554,7 +561,9 @@ impl WaylandDisplay {
     pub fn hide_cursor(&mut self) {
         if !self.state.cursor_hidden {
             self.state.cursor_hidden = true;
-            if let Some(ptr) = self.state.pointer.as_ref() {
+            if self.state.ptr_focus.is_some()
+                && let Some(ptr) = self.state.pointer.as_ref()
+            {
                 ptr.set_cursor(self.state.ptr_enter_serial, None, 0, 0);
             }
         }
@@ -748,6 +757,8 @@ struct WlState {
     activation: Option<XdgActivationV1>,
     blur_mgr: Option<OrgKdeKwinBlurManager>,
     text_input: Option<ZwpTextInputV3>,
+    cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
     outputs: HashMap<u32, OutputInfo>,
@@ -794,6 +805,27 @@ struct WlState {
 
 impl WlState {
     fn apply_cursor(&mut self, conn: &Connection) {
+        if self.ptr_focus.is_none() {
+            return;
+        }
+        if let Some(dev) = self.cursor_shape_device.as_ref() {
+            let shape = match self.cursor_style {
+                CursorStyle::Arrow => CursorShape::Default,
+                CursorStyle::IBeam => CursorShape::Text,
+                CursorStyle::PointingHand => CursorShape::Pointer,
+                CursorStyle::ResizeColumn => CursorShape::ColResize,
+                CursorStyle::ResizeRow => CursorShape::RowResize,
+                CursorStyle::ResizeUp => CursorShape::NResize,
+                CursorStyle::ResizeDown => CursorShape::SResize,
+                CursorStyle::ResizeLeft => CursorShape::WResize,
+                CursorStyle::ResizeRight => CursorShape::EResize,
+                CursorStyle::ResizeUpLeftDownRight => CursorShape::NwseResize,
+                CursorStyle::ResizeUpRightDownLeft => CursorShape::NeswResize,
+                CursorStyle::ClosedHand => CursorShape::Grabbing,
+            };
+            dev.set_shape(self.ptr_enter_serial, shape);
+            return;
+        }
         let (Some(ptr), Some(surf), Some(shm)) =
             (self.pointer.as_ref(), self.cursor_surface.as_ref(), self.shm.as_ref())
         else {
@@ -911,6 +943,8 @@ delegate_noop!(WlState: ignore XdgActivationV1);
 delegate_noop!(WlState: ignore OrgKdeKwinBlurManager);
 delegate_noop!(WlState: ignore OrgKdeKwinBlur);
 delegate_noop!(WlState: ignore ZwpTextInputManagerV3);
+delegate_noop!(WlState: ignore WpCursorShapeManagerV1);
+delegate_noop!(WlState: ignore WpCursorShapeDeviceV1);
 delegate_noop!(WlState: ignore wayland_client::protocol::wl_region::WlRegion);
 
 impl Dispatch<WlRegistry, GlobalListContents> for WlState {
@@ -1159,10 +1193,15 @@ impl Dispatch<WlSeat, ()> for WlState {
                 k.release();
             }
             if caps.contains(Capability::Pointer) && state.pointer.is_none() {
-                state.pointer = Some(seat.get_pointer(qh, ()));
+                let ptr = seat.get_pointer(qh, ());
+                state.cursor_shape_device = state.cursor_shape_mgr.as_ref().map(|m| m.get_pointer(&ptr, qh, ()));
+                state.pointer = Some(ptr);
             } else if !caps.contains(Capability::Pointer)
                 && let Some(p) = state.pointer.take()
             {
+                if let Some(dev) = state.cursor_shape_device.take() {
+                    dev.destroy();
+                }
                 p.release();
             }
         }
