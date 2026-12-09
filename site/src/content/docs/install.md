@@ -123,7 +123,7 @@ lumen update --check   # only say what is out
 
 - **lumen** comes from its newest release: the archive is fetched, checked against the release's checksums, and installed into the folder lumen is in, with its launcher entry, icons and services. A lumen you built from source is replaced by the release once a release newer than it is out.
 - **A package** (apt, dnf, zypper, pacman) can only be updated by its package manager, with root. lumen tells you once when a new version is out: install the new package the way you installed the first one. No distribution has lumen in its repositories yet, so your system's own updates don't bring it. `lumen update` doesn't run as root.
-- **The tools** ([glint](https://github.com/Vaspyyy/glint), crux, recap, seek, pulse, splice, and any made for lumen later) are updated with `go install`, the way they were installed, into the folder their program file is in (a link to it, in `~/.local/bin` say, keeps working). That needs Go. A tool that isn't installed stays so, and so does another program of the same name: only what Go built from the tool's module is updated. Only releases are installed: a tool that has none yet stays at the build you have. Which tools there are, `lumen update` reads from [a list in lumen's repository](https://github.com/Vaspyyy/lumen/blob/main/packaging/tools.txt), so a new tool is updated without a new lumen.
+- **The tools** ([Prism](https://github.com/Vaspyyy/prism) and [Pulse](https://github.com/Vaspyyy/pulse)) are updated with `go install` into their current bin directory. This needs Go, and only updates already-installed tools built from their corresponding Go module. Missing Prism command links can be added there without replacing an existing file or link. `lumen update --check` reports link problems without changing them. The updater discovers tools from [a list in lumen's repository](https://github.com/Vaspyyy/lumen/blob/main/packaging/tools.txt).
 - **Their agent skills**: a tool's `SKILL.md`, where an agent keeps it (`~/.claude/skills`, `~/.config/opencode/skills`, `~/.agents/skills`, `~/.codex/skills`), is brought to the skill of the tool's version. Only a skill that is word for word the one of some release is replaced; one you changed stays as it is, and so does one that lives in a git checkout (linked from the tool's own repository, say).
 
 Upgrading a script-installed lumen older than 0.9 to a Wayland-only release requires a Wayland session. If the daily timer cannot see that session, it leaves your installed version alone. On Wayland, run `lumen update` from a terminal to retry. If you still use X11, stay on [0.8.0](https://github.com/Vaspyyy/lumen/releases/tag/v0.8.0) and turn off the daily updater with `systemctl --user disable --now lumen-update.timer`.
@@ -141,6 +141,23 @@ systemctl --user enable --now lumen-update.timer
 To change how the daemon or the daily update runs, use `systemctl --user edit lumen` or `systemctl --user edit lumen-update.timer`: the change goes into a file of its own, which installs and updates leave alone. A unit file in `~/.config/systemd/user` that you change in place, or write yourself, is yours from then on: the install scripts and `--uninstall` leave it as it is, and it gets no more changes from lumen.
 
 A lumen that is running keeps running the old version until you close its windows. The [daemon](#the-daemon) then makes way for the new version by itself. The [release notes](/releases/) say what changed, and have a [feed](/rss.xml) to follow.
+
+### Switch from standalone tools to Prism
+
+Prism bundles the `glint`, `seek`, `recap`, `crux`, `splice`, `peek`, `lens`, and `pack` commands. Lumen no longer updates the old standalone versions of these tools, and it won't install Prism for you. Pulse remains a separate tool. A safe way to try Prism is to give it its own, **new** bin directory:
+
+```sh
+prism_bin="$(mktemp -d "$HOME/.prism-bin.XXXXXX")" &&
+  GOBIN="$prism_bin" go install github.com/Vaspyyy/prism/cmd/prism@latest &&
+  "$prism_bin/prism" install-links --dry-run --dir "$prism_bin" &&
+  "$prism_bin/prism" install-links --dir "$prism_bin" &&
+  "$prism_bin/prism" install-links --check --dir "$prism_bin" &&
+  export PATH="$prism_bin:$PATH" &&
+  command -v glint &&
+  command -v seek
+```
+
+Run these commands in a POSIX-compatible shell, stopping if a step fails. Both paths printed at the end should point into the new directory. Once you're happy with the switch, add that directory before the old bin directory in your shell's PATH. To roll back, undo the PATH change and open a new shell; the original binaries were never moved or overwritten. Don't run `prism install-links` in your old bin directory unless you've backed up any commands it would replace. If you already have Prism, you can also use `prism glint` or `prism seek` directly without changing your PATH.
 
 ## Remove it
 

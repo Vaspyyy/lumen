@@ -16,8 +16,8 @@ android {
         applicationId = "io.github.vaspyyy.lumen"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1000
-        versionName = "0.10.0"
+        versionCode = 1001
+        versionName = "0.10.1"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

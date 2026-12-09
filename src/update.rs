@@ -9,8 +9,8 @@
 //!
 //! The tools (prism — bundling glint, seek, recap, crux, splice, peek, lens,
 //! pack — and pulse) are installed with `go install`, and updated the same way,
-//! each into the folder its program file is in. After updating prism, lumen runs
-//! `prism install-links` to keep the tool symlinks up to date. Only the ones that
+//! each into the folder its program file is in. Lumen fills in missing Prism
+//! aliases without replacing anything already there. Only the tools that
 //! are installed, that Go built from their module, are updated, and only where Go
 //! is. Their newest version is the one `go list` names, through the user's own
 //! GOPROXY, which is what `go install` takes.
@@ -23,10 +23,10 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -46,13 +46,13 @@ const GITHUB: &str = "https://github.com/Vaspyyy";
 /// module path's capitals as `!` and the letter.
 const PROXY: &str = "https://proxy.golang.org/github.com/!vaspyyy";
 const DOCS: &str = "https://vaspyyy.github.io/lumen/docs/install/#updates";
+const PRISM_MIGRATION: &str = "https://vaspyyy.github.io/lumen/docs/install/#switch-from-standalone-tools-to-prism";
 /// The tools made for lumen, as this lumen knows them: the list in lumen's repository
 /// ([`TOOL_LIST`]) has the say, so that a new tool is updated without a new lumen.
 const TOOLS: &[&str] = &["prism", "pulse"];
-/// The sub-tools bundled inside the multicall `prism` binary, whose skills live at
-/// `tools/<name>/skill/SKILL.md` inside `github.com/Vaspyyy/prism`.
-const PRISM_SUBTOOLS: &[&str] =
-    &["glint", "seek", "recap", "crux", "splice", "peek", "lens", "pack", "doc", "pr", "probe", "trace"];
+/// These are Prism's legacy command aliases, not its subcommand-only tools.
+const PRISM_ALIASES: &[&str] = &["glint", "seek", "recap", "crux", "splice", "peek", "lens", "pack"];
+const PRISM_SUBCOMMANDS: &[&str] = &["doc", "pr", "probe", "trace"];
 const TOOL_LIST: &str = "https://raw.githubusercontent.com/Vaspyyy/lumen/main/packaging/tools.txt";
 /// How the list of tools starts.
 const LIST_HEADER: &str = "# The tools made for lumen";
@@ -246,7 +246,11 @@ fn update(how: How) -> i32 {
     update_lumen(how, &mut told, &mut report);
     let go = find("go", &go_folders()).first().cloned();
     for tool in tools() {
-        if let Some(now) = update_tool(&tool, go.as_deref(), how, &mut told, &mut report) {
+        let version = update_tool(&tool, go.as_deref(), how, &mut told, &mut report);
+        if tool == "prism" {
+            check_prism_migration(go.as_deref(), how, &mut report);
+        }
+        if let Some(now) = version {
             update_skills_for(&tool, &now, go.as_deref(), how, &mut told, &mut report);
         }
     }
@@ -678,15 +682,6 @@ fn update_tool(tool: &str, go: Option<&Path>, how: How, told: &mut Told, report:
         Ok(output)
             if output.status.success() && tool_version(tool, &program, Some(go)).is_some_and(|now| now >= newest) =>
         {
-            if tool == "prism" {
-                let _ = Command::new(&program)
-                    .args(["install-links", "--dir"])
-                    .arg(&folder)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
             println!("{tool} {ours} → {newest}");
             report.updated.push(format!("{tool} {ours} → {newest}"));
             return Some(newest);
@@ -702,6 +697,74 @@ fn update_tool(tool: &str, go: Option<&Path>, how: How, told: &mut Told, report:
     };
     report.failed(&failure, failed, how, told);
     Some(ours)
+}
+
+/// Tell standalone users what to do, and keep aliases usable even if Prism is
+/// already current. Never ask Prism's installer to replace an occupied path:
+/// an alias might be an old standalone binary or an unrelated user's command.
+fn check_prism_migration(go: Option<&Path>, how: How, report: &mut Report) {
+    let Some((prism, _)) = find_tool("prism", go) else {
+        let legacy: Vec<_> = PRISM_ALIASES.iter().copied().filter(|tool| find_tool(tool, go).is_some()).collect();
+        if !legacy.is_empty() {
+            let notice = format!(
+                "Standalone {} stay installed, but lumen no longer updates them. Switch to Prism: {PRISM_MIGRATION}",
+                legacy.join(", ")
+            );
+            println!("{notice}");
+            report.waiting.push(("prism standalone migration".into(), notice));
+        }
+        return;
+    };
+
+    let (missing, problems) = prism_aliases(&prism, how != How::Check);
+    if !missing.is_empty() {
+        let state = if how == How::Check { "missing" } else { "created" };
+        let message = format!("prism command links {state}: {}", missing.join(", "));
+        println!("{message}");
+        if how != How::Check {
+            report.updated.push(message);
+        }
+    }
+    if !problems.is_empty() {
+        let warning = format!("Prism command links incomplete: {}. See {PRISM_MIGRATION}", problems.join("; "));
+        if how == How::Check {
+            eprintln!("lumen: {warning}");
+        } else {
+            report.waiting.push((warning.clone(), warning.clone()));
+            report.failure(&Failure::Lasting(warning));
+        }
+    }
+}
+
+/// A symlink creation fails atomically if the name is taken. In particular,
+/// do not delete, rename, or follow a conflicting path to try and repair it.
+fn prism_aliases(prism: &Path, write: bool) -> (Vec<&'static str>, Vec<String>) {
+    let (Some(dir), Some(target)) = (prism.parent(), prism.file_name()) else {
+        return (Vec::new(), vec!["could not locate the Prism bin directory".into()]);
+    };
+    let mut missing = Vec::new();
+    let mut problems = Vec::new();
+    for &tool in PRISM_ALIASES {
+        let link = dir.join(tool);
+        match std::fs::symlink_metadata(&link) {
+            Ok(meta) if meta.is_symlink() && link.canonicalize().is_ok_and(|path| path == prism) => continue,
+            Ok(_) => {
+                problems.push(format!("{} is occupied (left unchanged)", link.display()));
+                continue;
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+            Err(err) => {
+                problems.push(format!("{}: {err}", link.display()));
+                continue;
+            },
+        }
+        if write && let Err(err) = symlink(target, &link) {
+            problems.push(format!("{}: {err}", link.display()));
+            continue;
+        }
+        missing.push(tool);
+    }
+    (missing, problems)
 }
 
 /// The tools made for lumen: the list in lumen's repository, or where it can't be read,
@@ -751,7 +814,7 @@ fn skill_folders() -> Vec<PathBuf> {
 fn update_skills_for(tool: &str, now: &Version, go: Option<&Path>, how: How, told: &mut Told, report: &mut Report) {
     update_skill(tool, tool, now, go, how, told, report);
     if tool == "prism" {
-        for subtool in PRISM_SUBTOOLS {
+        for subtool in PRISM_ALIASES.iter().chain(PRISM_SUBCOMMANDS) {
             update_skill(tool, subtool, now, go, how, told, report);
         }
     }
@@ -1255,13 +1318,14 @@ mod tests {
 
     #[test]
     fn a_skill_in_a_checkout_is_the_checkouts_but_a_home_that_is_one_doesnt_count() {
-        let home = Path::new("/h");
         let dir = std::env::temp_dir().join(format!("lumen-checkout-test-{}", std::process::id()));
+        // Limit this fixture to its own tree, even when TMPDIR is in a checkout.
+        let home = dir.join("home");
         let file = dir.join("repo/skill/SKILL.md");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        assert!(!in_checkout(&file, home));
+        assert!(!in_checkout(&file, &home));
         std::fs::write(dir.join("repo/.git"), "gitdir: elsewhere\n").unwrap(); // a worktree's
-        assert!(in_checkout(&file, home));
+        assert!(in_checkout(&file, &home));
         // the same with the folder above as home: a home's own .git doesn't count
         assert!(!in_checkout(&file, &dir.join("repo")));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1271,6 +1335,44 @@ mod tests {
     fn the_last_lines_are_what_went_wrong() {
         let said = b"go: downloading a\ngo: downloading b\n\nerror one\nerror two\n";
         assert_eq!(last_lines(said), "go: downloading b / error one / error two");
+    }
+
+    #[test]
+    fn prism_check_and_repair_never_replace_existing_commands() {
+        let root = std::env::temp_dir().join(format!("lumen-prism-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let prism = root.join("prism");
+        std::fs::write(&prism, "prism fixture").unwrap();
+        std::fs::write(root.join("glint"), "standalone fixture").unwrap();
+        symlink("missing-elsewhere", root.join("seek")).unwrap();
+        std::fs::create_dir(root.join("recap")).unwrap();
+        symlink(&prism, root.join("crux")).unwrap();
+
+        let (missing, conflicts) = prism_aliases(&prism, false);
+        assert_eq!(missing, ["splice", "peek", "lens", "pack"]);
+        assert_eq!(conflicts.len(), 3);
+        assert!(!root.join("splice").exists(), "check must not create links");
+
+        let (created, conflicts) = prism_aliases(&prism, true);
+        assert_eq!(created, missing);
+        assert_eq!(conflicts.len(), 3);
+        assert_eq!(std::fs::read_to_string(root.join("glint")).unwrap(), "standalone fixture");
+        assert_eq!(std::fs::read_link(root.join("seek")).unwrap(), Path::new("missing-elsewhere"));
+        assert!(root.join("recap").is_dir());
+        assert_eq!(std::fs::read_link(root.join("crux")).unwrap(), prism);
+        for alias in created {
+            assert_eq!(root.join(alias).canonicalize().unwrap(), prism);
+        }
+
+        // If a conflict is resolved manually, the next check does not need
+        // a new Prism version before it can create the missing alias.
+        std::fs::remove_file(root.join("glint")).unwrap();
+        let (created, conflicts) = prism_aliases(&prism, true);
+        assert_eq!(created, ["glint"]);
+        assert_eq!(conflicts.len(), 2);
+        assert!(prism_aliases(&prism, true).0.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
